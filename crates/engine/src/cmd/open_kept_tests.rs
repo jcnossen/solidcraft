@@ -123,3 +123,39 @@ fn a_rebuild_on_another_kernel_starts_the_rebuild_beside_the_window_again() {
     assert_eq!(opened.doc.features.len(), features, "no saved body is brought back over it");
     crate::wait_for_kept_designs();
 }
+
+/// A window that opened a design as another build's saved model rebuilds it beside itself. Once
+/// that rebuild has ended and left the design as it was read, this build keeps its model, as an
+/// open that rebuilt first keeps it: the next open of the same file takes it, evaluates nothing
+/// and rebuilds nothing beside the window. Before, the rebuild was kept nowhere, so a design that
+/// was only opened (never saved by this build) was rebuilt in full at every open.
+#[test]
+fn the_rebuild_beside_the_window_is_kept_for_the_next_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let windowed = || Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30})).unwrap();
+    s.execute("solid.fillet", &json!({"edges": [[10, 10, 30]], "radius": 2})).unwrap();
+    let path = with_stale_model(dir.path(), "rebuilt.sc", &s.doc, &s.model.saved(&s.doc).unwrap());
+
+    let mut first = windowed();
+    first.execute("doc.open", &json!({"path": path})).unwrap();
+    assert!(first.rechecking(), "that build's model is rebuilt beside the window");
+    assert!(first.settle_recheck(true).is_empty(), "the rebuild matches what the file kept");
+    assert!(!first.rechecking() && !first.is_dirty());
+    assert_eq!(volumes(&first), volumes(&s));
+    crate::wait_for_kept_designs();
+
+    let mut again = windowed();
+    again.execute("doc.open", &json!({"path": path})).unwrap();
+    assert!(!again.rechecking(), "this build's rebuild was kept: nothing is rebuilt beside the window again");
+    assert_eq!(again.model.recomputed, 0, "nor evaluated by the open");
+    assert_eq!(volumes(&again), volumes(&s));
+    assert_eq!(again.doc, first.doc);
+
+    // A script's open takes it too.
+    let mut scripted = Session::default();
+    scripted.execute("doc.open", &json!({"path": path})).unwrap();
+    assert_eq!(scripted.model.recomputed, 0);
+    assert_eq!(volumes(&scripted), volumes(&s));
+}

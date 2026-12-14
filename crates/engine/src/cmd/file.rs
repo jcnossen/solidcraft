@@ -2671,7 +2671,11 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Another build's model taken as it is is never kept as this build's, even when it evaluated
     // the features whose state a thinned file left out: its rebuild beside the window decides.
-    let keep = kept.filter(|_| !rebuild).and_then(|kept| kept.prepare(&opened));
+    // Its rebuild keeps this build's model instead, when it leaves the design as it was read.
+    let (keep, keep_rebuilt) = match kept {
+        Some(kept) if rebuild => (None, Some(kept.for_rebuild(disk))),
+        kept => (kept.and_then(|kept| kept.prepare(&opened)), None),
+    };
     // A kept model was kept only where the rebuild matched the file's stale model: nothing to
     // compare again. A model taken as it is is compared when its rebuild ends
     // ([`Session::settle_recheck`]).
@@ -2685,7 +2689,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     if rebuild {
         // A model saved while its checks ran is no model to keep a body as.
         let saved = if from_file { file.stale.filter(|m| !m.is_unchecked()) } else { None };
-        s.recheck = super::open_saved_model::Recheck::start(s.doc.clone(), saved, s.model.state(), s.validation());
+        s.recheck = super::open_saved_model::Recheck::start_keeping(s.doc.clone(), saved, s.model.state(), s.validation(), keep_rebuilt);
     }
     Ok(reply)
 }
@@ -2764,6 +2768,51 @@ impl OpenedEvaluation {
         }
         let (saved, pending) = saved_geometry_now(opened, &opened.doc)?;
         Some(KeepOpened { cache: self.cache, key: self.key, doc: (*opened.doc).clone(), saved, pending })
+    }
+
+    /// Where the rebuild beside the window keeps its model, for an open that took another
+    /// build's model as it is and evaluated nothing ([`KeepRebuilt`]). `disk` is the file as
+    /// the open read it.
+    pub(super) fn for_rebuild(self, disk: Option<solidcraft_io::design_lock::FileStamp>) -> KeepRebuilt {
+        KeepRebuilt { cache: self.cache, key: self.key, disk, model: None }
+    }
+}
+
+/// Where a design that opened as another build's saved model keeps the model this build makes
+/// of it beside the window ([`super::open_saved_model::Recheck`]), under the name
+/// [`OpenedEvaluation`] gives the file: the next open of the unchanged file then takes it as
+/// this build's own, evaluates nothing and rebuilds nothing beside the window. Before, the
+/// rebuild was kept nowhere, so a design opened and never saved by this build was rebuilt in
+/// full at every open.
+pub(crate) struct KeepRebuilt {
+    cache: solidcraft_io::ImportCache,
+    key: String,
+    /// The file as the open read it: a file saved since holds this build's model itself.
+    disk: Option<solidcraft_io::design_lock::FileStamp>,
+    /// The design as rebuilt and its model as a file keeps it, taken on the rebuild's thread.
+    model: Option<(Document, solidcraft_doc::SavedModel, solidcraft_doc::PendingChecks)>,
+}
+
+impl KeepRebuilt {
+    /// Take the model to keep: `model`, the rebuild of `doc`. On the rebuild's thread, so the
+    /// window does not pay for it. Nothing is taken of a model with no bodies, or one a file
+    /// would not keep either ([`solidcraft_doc::Model::saved_now`]).
+    pub(super) fn prepare(&mut self, doc: &Document, model: &solidcraft_doc::Model) {
+        if model.state().bodies.is_empty() {
+            return;
+        }
+        self.model = model.saved_now(doc).map(|(saved, pending)| (doc.clone(), saved, pending));
+    }
+
+    /// Keep it once `s` has taken the rebuild, on a thread of its own, as [`KeepOpened::write`]
+    /// does. Only when the rebuild left the design as it was read: not with unsaved changes (a
+    /// body kept as saved is one), a sketch being edited, or a file saved since the open.
+    pub(super) fn write(self, s: &Session) {
+        let Some((doc, saved, pending)) = self.model else { return };
+        if s.is_dirty() || s.active_sketch.is_some() || s.disk != self.disk {
+            return;
+        }
+        self.cache.write_after(self.key, doc, saved, json!({}), move |saved| pending.settle(saved));
     }
 }
 

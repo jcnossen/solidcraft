@@ -150,8 +150,9 @@ impl OpenSteps {
             linked_bodies,
             provisional,
             stale,
-            // Kept again only when this open evaluates the design.
-            kept: kept.filter(|_| !reused),
+            // Kept again only when this open evaluates the design, or when it takes an earlier
+            // build's model, whose rebuild beside the window is kept ([`Self::finish`]).
+            kept: kept.filter(|_| !reused || kept_stale),
             taken,
             kept_stale,
         };
@@ -225,8 +226,14 @@ impl OpenSteps {
         }
         let opened = Session { linked_bodies: self.linked_bodies, ..Session::with_model(self.doc, self.visibility, self.model) }
             .located_with(Some(&self.path), self.checked.chain.clone());
-        let keep = self.kept.filter(|_| evaluated).and_then(|kept| kept.prepare(&opened));
         let rebuild = (self.taken.is_some() || self.kept_stale) && !evaluated;
+        // Another build's model taken as it is is never kept as this build's: its rebuild beside
+        // the window keeps this build's, when it leaves the design as it was read.
+        let (keep, keep_rebuilt) = match self.kept {
+            Some(kept) if rebuild => (None, Some(kept.for_rebuild(self.disk))),
+            Some(kept) if evaluated && !self.kept_stale => (kept.prepare(&opened), None),
+            _ => (None, None),
+        };
         // Another build's model that could not be taken after all (another check mode): the
         // design was evaluated here, and is compared with it as an open that rebuilt first is.
         // Never one saved while its checks ran ([`solidcraft_doc::SavedModel::is_unchecked`]).
@@ -237,7 +244,7 @@ impl OpenSteps {
         }
         if rebuild {
             let saved = self.taken.filter(|m| !m.is_unchecked());
-            s.recheck = super::super::open_saved_model::Recheck::start(s.doc.clone(), saved, s.model.state(), s.validation());
+            s.recheck = super::super::open_saved_model::Recheck::start_keeping(s.doc.clone(), saved, s.model.state(), s.validation(), keep_rebuilt);
         }
         Ok(reply)
     }

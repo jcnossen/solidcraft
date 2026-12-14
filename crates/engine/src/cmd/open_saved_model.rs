@@ -715,6 +715,10 @@ pub struct Recheck {
     /// The rebuild until it starts ([`Session::begin_recheck`]): the window starts it once it
     /// is idle, so it never competes with what the user does first.
     waiting: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Where this build keeps the rebuild for the next open of the file, with the model the
+    /// rebuild's thread took for it ([`super::file::KeepRebuilt`]): taken once, by the session
+    /// that takes a rebuild that left the design as it was read.
+    keep: Arc<Mutex<Option<super::file::KeepRebuilt>>>,
 }
 
 /// Whether the design `now` is another one than `rebuilt` for the rebuild: anything but its name
@@ -764,6 +768,21 @@ impl Recheck {
         shown: Arc<ModelState>,
         validation: solidcraft_kernel::Validation,
     ) -> Option<Arc<Recheck>> {
+        Self::start_keeping(doc, saved, shown, validation, None)
+    }
+
+    /// [`Self::start`] for a design just opened from a file: a rebuild that leaves the design as
+    /// it was read is kept through `keep` for the next open of that file
+    /// ([`super::file::KeepRebuilt`]).
+    pub(crate) fn start_keeping(
+        doc: Arc<Document>,
+        saved: Option<SavedModel>,
+        shown: Arc<ModelState>,
+        validation: solidcraft_kernel::Validation,
+        keep: Option<super::file::KeepRebuilt>,
+    ) -> Option<Arc<Recheck>> {
+        let keep = Arc::new(Mutex::new(keep));
+        let kept_for_next_open = keep.clone();
         let progress = Arc::new(solidcraft_doc::progress::Progress::default());
         let done: Arc<(Mutex<Option<Option<Rebuilt>>>, Condvar)> = Default::default();
         let on_end: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = Default::default();
@@ -802,6 +821,15 @@ impl Recheck {
                 Rebuilt { model, realigned, differs, hardware, kept }
             });
             let rebuilt = rebuilt.filter(|_| !watched.is_cancelled());
+            // This build's model of the design as it was read, for the next open of its file:
+            // taken here, not on the window's thread. A rebuild that keeps a body as saved
+            // changes the design, and is not kept.
+            if let Some(rebuilt) = rebuilt.as_ref().filter(|r| r.kept.is_none())
+                && let Ok(mut keep) = kept_for_next_open.lock()
+                && let Some(keep) = keep.as_mut()
+            {
+                keep.prepare(&design, &rebuilt.model);
+            }
             if let Ok(mut done) = slot.0.lock() {
                 *done = Some(rebuilt);
             }
@@ -822,7 +850,7 @@ impl Recheck {
             }
         };
         let waiting: Box<dyn FnOnce() + Send> = Box::new(spawn);
-        Some(Arc::new(Recheck { doc, progress, done, on_end, waiting: Mutex::new(Some(waiting)) }))
+        Some(Arc::new(Recheck { doc, progress, done, on_end, waiting: Mutex::new(Some(waiting)), keep }))
     }
 
     /// Start the rebuild, once.
@@ -1000,6 +1028,11 @@ impl Session {
         if self.read_only && clean {
             self.saved = self.doc.clone();
             self.forget_dirty_answer();
+        }
+        // This build's model of the design as its file holds it: kept for the next open, which
+        // then rebuilds nothing ([`super::file::KeepRebuilt`]).
+        if let Some(keep) = recheck.keep.lock().ok().and_then(|mut keep| keep.take()) {
+            keep.write(self);
         }
         differs
             .into_iter()

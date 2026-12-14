@@ -337,6 +337,21 @@ Before the session is ready the cache still supplies the picture (a bounded mesh
 of the placed bodies) shown while opening. Earlier `cache/key.json` and
 `cache/brep.bin` entries are ignored.
 
+### The rebuild beside the window is kept
+
+A window takes another build's model of exactly this document as the design's at
+once, ready to edit, and this build rebuilds the design beside the window once the
+window is idle (`Session::settle_recheck`); a body that came out differently is kept
+as saved, and the open says which. When that rebuild ends and leaves the design as
+it was read, this build keeps the rebuilt model on this computer with the reused
+imports, as an open that evaluated the design keeps its model (`OpenedEvaluation`).
+The next open of the unchanged file with this build takes it: nothing is evaluated,
+and nothing is rebuilt beside the window. Before, that rebuild was kept nowhere, so
+a design that was opened and never saved by this build was rebuilt in full at every
+open. A rebuild that changed the design (a body kept as saved), a design with
+unsaved changes and a file saved meanwhile are not kept; a save writes this build's
+model into the file, as before. `SOLIDCRAFT_NO_MODEL_CACHE` keeps none.
+
 ## Review increments and kernel independence
 
 The implementation is split into the following review increments after the
