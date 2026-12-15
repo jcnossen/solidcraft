@@ -91,7 +91,8 @@ fn draw_canvas(app: &mut SolveApp, ui: &mut egui::Ui, kind: ViewKind) {
             let id = app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id);
             crate::drawing_sheet_page::show_view(app, ui, id);
         }
-        _ => crate::viewport::show(app, ui),
+        // A view of one part shows that part alone (`view_part`).
+        _ => crate::view_part::shown(app, |app| crate::viewport::show(app, ui)),
     }
 }
 

@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.open_part_window": "Open in New Window"
+  },
+  "ar": {
+    "ui.open_part_window": "فتح في نافذة جديدة"
+  },
+  "de": {
+    "ui.open_part_window": "In neuem Fenster öffnen"
+  },
+  "he": {
+    "ui.open_part_window": "פתיחה בחלון חדש"
+  },
+  "ja": {
+    "ui.open_part_window": "新しいウィンドウで開く"
+  },
+  "ko": {
+    "ui.open_part_window": "새 창에서 열기"
+  },
+  "vi": {
+    "ui.open_part_window": "Mở trong cửa sổ mới"
+  },
+  "zh": {
+    "ui.open_part_window": "在新窗口中打开"
+  }
+}

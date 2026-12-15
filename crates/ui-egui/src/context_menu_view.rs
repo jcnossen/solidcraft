@@ -196,6 +196,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 crate::dialogs_assembly::find_joint(app, id);
             }
         }
+        "ui.openPartWindow" => {
+            if let Some(path) = ids_of(p, "path") {
+                crate::view_part::open(app, &path);
+            }
+        }
         "ui.newView" => drop(crate::browser::save_view(app, None)),
         // Saved sections (the browser's Analysis folder): a plane kept as one is named, then
         // renamed in place.

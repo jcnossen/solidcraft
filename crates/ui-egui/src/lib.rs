@@ -535,6 +535,7 @@ pub use solidcraft_ui_kit::view_compass;
 mod view_confirm;
 pub mod view_gizmo;
 mod view_memory;
+mod view_part;
 pub mod view_pick;
 mod view_setups;
 mod view_setups_ui;
@@ -5703,7 +5704,8 @@ impl SolveApp {
 
     /// Apply view.fit / view.home to the active canvas, retaining each canvas's framing policy.
     fn frame_view(&mut self, home: bool) {
-        self.frame_view_bounds(home, None);
+        // A view of one part is fitted to that part (`view_part`).
+        crate::view_part::shown(self, |app| app.frame_view_bounds(home, None));
     }
 
     /// Frame a preview's result through the same path, using its bounds before it is committed.
@@ -6623,7 +6625,7 @@ impl SolveApp {
             dim_view::set_model_drawn(Vec::new());
             render_workspace::show(self, ui);
         } else {
-            viewport::show(self, ui);
+            view_part::shown(self, |app| viewport::show(app, ui));
         }
         view_window_drag::paint_hover_outline(self, ui);
     }

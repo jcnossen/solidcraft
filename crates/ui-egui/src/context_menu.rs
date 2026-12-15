@@ -654,6 +654,30 @@ pub fn isolate_occurrence_item(app: &SolveApp, path: &[u64]) -> Item {
     act("ui.isolateOccurrence", "Isolate", "body").with(json!({ "path": path })).key(&isolate_key(app))
 }
 
+/// A placement's part in a window of its own, which shows that part alone while the other views
+/// keep showing the whole design (`view_part`): offered where the app has windows.
+fn open_in_window_item(app: &SolveApp, path: &[u64]) -> Option<Item> {
+    crate::view_windows::supports_pop_out(app).then(|| act("ui.openPartWindow", "Open in New Window", "panel_popout").with(json!({ "path": path })))
+}
+
+/// Open in New Window follows the Isolate of one placement (and the Exit Isolation after it).
+fn add_open_in_window(app: &SolveApp, v: &mut Vec<Item>) {
+    if v.iter().any(|item| item.id == "ui.openPartWindow") {
+        return;
+    }
+    let Some((at, isolate)) = v.iter().enumerate().find(|(_, item)| item.id == "ui.isolateOccurrence") else { return };
+    let params = isolate.params.as_ref();
+    let ids = |path: &Value| path.as_array().map(|ids| ids.iter().filter_map(Value::as_u64).collect::<Vec<u64>>()).filter(|ids| !ids.is_empty());
+    let path = match params.and_then(|p| p.get("paths")).and_then(Value::as_array).map(Vec::as_slice) {
+        Some([one]) => ids(one),
+        Some(_) => None,
+        None => params.and_then(|p| p.get("path")).and_then(ids),
+    };
+    let Some(open) = path.and_then(|path| open_in_window_item(app, &path)) else { return };
+    let after = if v.get(at + 1).is_some_and(|item| item.id == "ui.unisolate") { at + 2 } else { at + 1 };
+    v.insert(after, open);
+}
+
 /// While an Isolate is in effect, Exit Isolation follows the menu's Isolate entry (#8120), unless
 /// the menu offers it already, as the empty-space menu does. On what is already all that is on
 /// screen Isolate would change nothing, so Exit Isolation takes its place there.
@@ -1043,6 +1067,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         v.push(crate::render_workspace::assign::menu(app, name));
     }
     add_unisolate(app, &mut v);
+    add_open_in_window(app, &mut v);
     // Several items of the folder selected: they can be grouped.
     if let Some(p) = crate::browser::selection_group(app, target) {
         v.push(Item::sep());
@@ -2212,6 +2237,13 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
             .position(isolates)
             .map_or_else(|| entries.iter().position(|item| item.id == "ui.zoomTo").unwrap_or(entries.len()), |i| i + 1);
         entries.insert(at, enable);
+    }
+    // This placement's part in a window of its own, with its Isolate, before Zoom to Selection.
+    if selected_paths.len() <= 1
+        && let Some(open) = open_in_window_item(app, path)
+    {
+        let at = entries.iter().position(|item| item.id == "ui.zoomTo").unwrap_or(entries.len());
+        entries.insert(at, open);
     }
     // One placement of several can show another design on its own, above the row for all of them.
     if app.session.doc.links.contains_key(&placement.component)
@@ -4268,6 +4300,7 @@ mod tests {
             "ui.sketchDims",
             "ui.sketchProfile",
             "ui.isolateOccurrence",
+            "ui.openPartWindow",
             "ui.setHome",
             "ui.navigatorStyle",
             "ui.navPreset",
