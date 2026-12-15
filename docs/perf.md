@@ -80,6 +80,11 @@ in 50 to 57 s, and with the limit raised to 1 GB (Preferences > General > Larges
 then a save) the file keeps every state (339 MB unpacked, a 36 MB file) and opens in 6 to 9 s
 with nothing evaluated.
 
+No model changed: `solidcraft-cli eval` of the design opened from each build's file gives the
+same 647 bodies with the same numbers, and so does a full evaluation by each build. (A design
+taken from a saved model and one evaluated in full differ in the last digits of some bounding
+boxes, by at most 2.8e-14 mm, in both builds alike.)
+
 The features left out are still most of them: a state lists every body of the model at that
 point, so a state from early in the timeline needs the early form of nearly every body, and
 the slowest features come first whatever their states cost. What fits is bounded by the bodies'
