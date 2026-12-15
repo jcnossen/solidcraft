@@ -1,5 +1,6 @@
 //! Which part of the design the History bar shows, as a path from the whole design down to one
-//! component. While a component is being edited, or one component is picked in the Browser, the
+//! component. While a component is being edited, or one component is picked (its row in the
+//! Browser, or its bodies, faces or edges in the view: [`focus`]), the
 //! bar shows its features, those of the components inside it, and a feature owned elsewhere that
 //! changed one of its bodies (#25288). A path ahead of the
 //! features names the way there: "All components", the components around it, then itself. A
@@ -33,8 +34,8 @@ const DEPTH_MAX: usize = 64;
 /// Which part of the design the History bar shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum Scope {
-    /// The component being edited, else the one picked in the Browser; the whole design when
-    /// there is neither.
+    /// The component being edited, else the one picked in the view or in the Browser
+    /// ([`focus`]); the whole design when there is neither.
     #[default]
     Follow,
     /// The whole design.
@@ -43,14 +44,89 @@ pub(crate) enum Scope {
     Component(u64),
 }
 
-/// The component being edited, else the one component picked in the Browser.
+/// The component being edited; else the one component picked: the one whose bodies, faces, edges
+/// or placements are selected (a part picked in the view shows its features as its row picked in
+/// the Browser does), else the one whose row is picked in the Browser. A click on a row clears
+/// the selection, so the later of the two picks is the one followed.
 pub(crate) fn focus(app: &SolveApp) -> Option<u64> {
     let focus = match app.tree.picked_components.as_slice() {
         _ if app.session.active_component != 0 => Some(app.session.active_component),
-        [one] if *one != 0 => Some(*one),
-        _ => None,
+        rows => picked_in_view(app).or(match rows {
+            [one] if *one != 0 => Some(*one),
+            _ => None,
+        }),
     };
     focus.filter(|c| exists(app, *c))
+}
+
+/// The component the selection stands for ([`picked_in_view`]), kept while the same selection
+/// stands: the bar asks at every frame, and the selected bodies are looked up in the placed model.
+#[derive(Default)]
+pub(crate) struct PickedFocus {
+    /// The session, its revision (a change of the selection moves it) and how many items are
+    /// selected.
+    key: Option<(u64, u64, usize)>,
+    component: Option<u64>,
+}
+
+/// The one component every selected body, face, edge, vertex and placement belongs to. None when
+/// nothing is selected, when anything else is selected with them (a feature, a sketch curve),
+/// when they belong to more than one component, and when they are the design's own, in no
+/// component.
+fn picked_in_view(app: &SolveApp) -> Option<u64> {
+    let session = &app.session;
+    if session.selection.is_empty() {
+        return None;
+    }
+    let key = (session.uid, session.revision, session.selection.len());
+    let mut kept = app.tree.picked_focus.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if kept.key != Some(key) {
+        kept.key = Some(key);
+        kept.component = component_of_selection(app);
+    }
+    kept.component
+}
+
+fn component_of_selection(app: &SolveApp) -> Option<u64> {
+    use solidcraft_engine::Sel;
+    let mut names: HashSet<&str> = HashSet::new();
+    let mut component: Option<u64> = None;
+    for selected in &app.session.selection {
+        match selected {
+            Sel::Body { name } => {
+                names.insert(name.as_str());
+            }
+            Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => {
+                names.insert(body.as_str());
+            }
+            Sel::Occurrence { path } => {
+                let id = app.session.occurrence_placement(path).ok()?.component;
+                if component.is_some_and(|c| c != id) {
+                    return None;
+                }
+                component = Some(id);
+            }
+            _ => return None,
+        }
+    }
+    if !names.is_empty() {
+        // One walk over the placed bodies, whatever the number selected.
+        let world = crate::open_meshing::session_world(&app.session);
+        let mut found = 0usize;
+        for body in world.bodies.iter().filter(|b| names.contains(b.name.as_str())) {
+            let id = app.session.doc.model_body_component(body);
+            if component.is_some_and(|c| c != id) {
+                return None;
+            }
+            component = Some(id);
+            found += 1;
+        }
+        // A body the placed model does not hold says nothing of its component.
+        if found < names.len() {
+            return None;
+        }
+    }
+    component.filter(|c| *c != 0)
 }
 
 fn exists(app: &SolveApp, component: u64) -> bool {

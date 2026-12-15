@@ -456,6 +456,9 @@ pub struct TreeState {
     /// Which features changed which bodies, for the History bar to list a cut on every part it
     /// changed (#25288). Filled when that list is drawn.
     pub(crate) touch: std::sync::Mutex<crate::timeline_scope::TouchCache>,
+    /// The component the selection in the view stands for, for the History bar to follow
+    /// (`timeline_scope::focus`): kept while the same selection stands.
+    pub(crate) picked_focus: std::sync::Mutex<crate::timeline_scope::PickedFocus>,
     /// The runs and folders opened and folded in the active design's History (`history_folds`).
     pub(crate) history_folds: crate::history_folds::Folds,
     /// Those of designs with a file, by file, kept between runs (`history_folds`).

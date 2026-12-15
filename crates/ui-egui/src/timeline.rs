@@ -3088,6 +3088,33 @@ mod tests {
         h.app.tree.picked_components.clear();
         h.frames(3);
         assert!(handle_at("timeline:Root sketch").is_some(), "nothing picked shows the whole design again");
+
+        // A body of the leg picked in the view shows the leg's features, as the leg's row picked
+        // in the Browser does; a body of the arm picked after it shows the arm's, and nothing
+        // selected the whole design again.
+        for (part, name) in [("Leg", "LegBox"), ("Arm", "ArmBox")] {
+            h.app.run("component.activate", json!({"component": ids[part]})).unwrap();
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": name})).unwrap();
+        }
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.frames(3);
+        let body_of = |h: &Harness, component: u64| {
+            let world = h.app.session.world_state().unwrap();
+            world.bodies.iter().find(|b| h.app.session.doc.model_body_component(b) == component).map(|b| b.name.clone()).unwrap()
+        };
+        let (leg_body, arm_body) = (body_of(&h, ids["Leg"]), body_of(&h, ids["Arm"]));
+        h.app.run("select.set", json!({"items": [{"type": "body", "name": leg_body}]})).unwrap();
+        h.frames(3);
+        assert!(handle_at("timeline:Leg0").is_some() && handle_at("timeline:Root sketch").is_none(), "a body of the leg picked in the view");
+        h.app.run("select.set", json!({"items": [{"type": "body", "name": arm_body}]})).unwrap();
+        h.frames(3);
+        assert!(handle_at("timeline:Arm0").is_some() && handle_at("timeline:Leg0").is_none(), "then a body of the arm");
+        h.app.run("select.set", json!({"items": [{"type": "body", "name": leg_body}, {"type": "body", "name": arm_body}]})).unwrap();
+        h.frames(3);
+        assert!(handle_at("timeline:Root sketch").is_some(), "bodies of two components show the whole design");
+        h.app.run("select.clear", json!({})).unwrap();
+        h.frames(3);
+        assert!(handle_at("timeline:Root sketch").is_some(), "nothing selected shows the whole design again");
     }
 
     /// While a component is edited, its features keep their place in the design: the marker
