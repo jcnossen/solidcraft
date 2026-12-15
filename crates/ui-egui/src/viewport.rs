@@ -1466,6 +1466,8 @@ fn base_scene_key_with_names(
         (app.preferences.isolate_others, isolated).hash(&mut h);
     }
     app.dialog.as_ref().map(|d| &d.edit_source_bodies).hash(&mut h);
+    // A view of one part shows that part alone (`view_part`).
+    app.session.shown_alone_key().hash(&mut h);
     app.session.visibility.hidden_occurrences.hash(&mut h);
     app.session.visibility.disabled_occurrences.hash(&mut h);
     app.session.visibility.hidden_sketches.hash(&mut h);
@@ -6484,6 +6486,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     crate::hole_place::snapping(app).hash(&mut h);
     crate::drag_snap::suppressed().hash(&mut h);
     app.session.visibility.hidden_bodies.hash(&mut h);
+    app.session.shown_alone_key().hash(&mut h);
     app.dialog.as_ref().map(|d| &d.edit_source_bodies).hash(&mut h);
     app.session.visibility.hidden_occurrences.hash(&mut h);
     app.session.visibility.hidden_sketches.hash(&mut h);
@@ -9650,6 +9653,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     app.preferences.reference_geometry_through_bodies.hash(&mut h);
     app.session.visibility.hidden_origin.hash(&mut h);
     app.session.visibility.hidden_bodies.hash(&mut h);
+    app.session.shown_alone_key().hash(&mut h);
     app.dialog.as_ref().map(|d| &d.edit_source_bodies).hash(&mut h);
     app.session.visibility.hidden_occurrences.hash(&mut h);
     app.session.visibility.disabled_occurrences.hash(&mut h);
@@ -14320,6 +14324,7 @@ fn origin_hidden_key(app: &SolveApp, proj: &Proj) -> u64 {
     crate::sketch_display::projection_key(proj, app.viewport.pixels_per_point()).hash(&mut h);
     app.ui.visual_style.hash(&mut h);
     app.session.visibility.hidden_bodies.hash(&mut h);
+    app.session.shown_alone_key().hash(&mut h);
     app.session.visibility.hidden_occurrences.hash(&mut h);
     app.session.visibility.disabled_occurrences.hash(&mut h);
     app.session.visibility.hidden_folders.hash(&mut h);

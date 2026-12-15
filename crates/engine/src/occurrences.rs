@@ -1335,7 +1335,25 @@ impl Session {
     /// thousands of bodies the calls alone took two fifths of the window thread.
     #[inline]
     pub fn body_visible(&self, name: &str) -> bool {
+        // A view of one part shows that part alone ([`Session::show_alone`]).
+        if self.shown_alone.as_ref().is_some_and(|alone| !alone.names.contains(name)) {
+            return false;
+        }
         self.shows_every_body() || self.body_shown_among_hidden(name)
+    }
+
+    /// Show `alone`'s bodies and no other until this is called again (`None`: every body the
+    /// design shows), and say what was shown alone before, to put back. For the view that draws
+    /// or handles one part of the design: nothing the design hides changes
+    /// ([`Session::visibility`]), so nothing of it is saved or kept in an undo step.
+    pub fn show_alone(&mut self, alone: Option<std::sync::Arc<crate::ShownAlone>>) -> Option<std::sync::Arc<crate::ShownAlone>> {
+        std::mem::replace(&mut self.shown_alone, alone)
+    }
+
+    /// Tells the bodies shown alone from any others, and from none (0): what a view keeps of the
+    /// scene it drew depends on it as on what the design hides.
+    pub fn shown_alone_key(&self) -> u64 {
+        self.shown_alone.as_ref().map_or(0, |alone| alone.key)
     }
 
     /// Nothing can hide a body: no body, placement or folder is hidden and no sketch is open

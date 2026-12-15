@@ -4,12 +4,13 @@
 //! a change made in either shows in both. Unlike Isolate, which hides the other parts in every
 //! view, nothing of it is kept in what the design hides (`Session::visibility`).
 //!
-//! While such a view is drawn, and while its camera is fitted, the bodies outside its part are
-//! hidden for that work alone ([`shown`]): the viewport's own code then draws, picks and frames
-//! what it is given, as it is given a view's own camera and sections
-//! (`documents::with_view_look`). Views of no part are drawn exactly as before.
+//! While such a view is drawn, and while its camera is fitted, the session shows its part alone
+//! ([`shown`], `Session::show_alone`): the viewport's own code then draws, picks and frames what
+//! it is given, as it is given a view's own camera and sections (`documents::with_view_look`).
+//! What the design hides is not touched, so a command run meanwhile saves and undoes nothing of
+//! it. Views of no part are drawn exactly as before.
 
-use std::collections::HashSet;
+use std::sync::Arc;
 
 use serde_json::json;
 use solidcraft_views::{DesignView, ViewKind};
@@ -44,26 +45,13 @@ fn current(app: &SolveApp) -> Option<Vec<u64>> {
 }
 
 /// Run `work` (drawing the view, fitting its camera) with only the part of the view at hand
-/// shown: every other body the design shows is hidden while `work` runs, and shown again after.
-/// A view of the whole design, and a part that no longer exists, run `work` as it is.
-///
-/// Only what was hidden here is shown again, so what a command run inside `work` hides or shows
-/// stays as the command left it.
+/// shown. A view of the whole design, and a part that no longer exists, run `work` as it is.
 pub(crate) fn shown<T>(app: &mut SolveApp, work: impl FnOnce(&mut SolveApp) -> T) -> T {
     let Some(path) = current(app) else { return work(app) };
     let Ok(part) = app.session.occurrence_bodies_shared(&path, true) else { return work(app) };
-    let part: HashSet<&str> = part.iter().map(String::as_str).collect();
-    let world = crate::open_meshing::session_world(&app.session);
-    let added: HashSet<String> = {
-        let hidden: HashSet<&str> = app.session.visibility.hidden_bodies.iter().map(String::as_str).collect();
-        world.bodies.iter().map(|b| b.name.as_str()).filter(|name| !part.contains(name) && !hidden.contains(name)).map(str::to_owned).collect()
-    };
-    if added.is_empty() {
-        return work(app);
-    }
-    app.session.visibility.hidden_bodies.extend(added.iter().cloned());
+    let before = app.session.show_alone(Some(Arc::new(solidcraft_engine::ShownAlone::new(&part))));
     let out = work(app);
-    app.session.visibility.hidden_bodies.retain(|name| !added.contains(name));
+    app.session.show_alone(before);
     out
 }
 

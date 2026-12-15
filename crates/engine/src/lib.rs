@@ -1867,6 +1867,11 @@ pub struct Session {
     pub(crate) drawing_scenes: drawing_scene::Cache,
     /// The visibility the design file holds (what `is_dirty` compares with).
     saved_visibility: Visibility,
+    /// The bodies a view of one part shows alone, while that view is drawn or handled
+    /// ([`Session::show_alone`]): every other body reads as not visible
+    /// ([`Session::body_visible`]). It is no part of what the design hides (`visibility`): never
+    /// saved, and never in an undo step, so a command run meanwhile keeps nothing of it.
+    shown_alone: Option<Arc<ShownAlone>>,
     /// The visibility when this session was made as a [`Session::scratch`] copy: what
     /// [`Session::accept_computed`] compares with to keep the copy's own visibility changes.
     scratch_visibility: Option<Box<Visibility>>,
@@ -1915,6 +1920,24 @@ pub struct Session {
     /// keyed by component id (`None` when a link was not found or skipped). Lets the UI record
     /// the exact stamp the engine decided `changed` against without re-stating files.
     pub(crate) last_link_stamps: std::collections::BTreeMap<u64, Option<(std::time::SystemTime, u64)>>,
+}
+
+/// The bodies a view of one part shows alone ([`Session::show_alone`]).
+#[derive(Debug)]
+pub struct ShownAlone {
+    names: std::collections::HashSet<String>,
+    key: u64,
+}
+
+impl ShownAlone {
+    /// The bodies `names`, and nothing else, shown.
+    pub fn new(names: &[String]) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        names.hash(&mut h);
+        // Never 0: that is the key of a view of the whole design ([`Session::shown_alone_key`]).
+        ShownAlone { names: names.iter().cloned().collect(), key: h.finish() | 1 }
+    }
 }
 
 /// A sketch changed by one frame of an interactive gesture (`live: true`).
@@ -2750,6 +2773,7 @@ impl Session {
             replacements: 0,
             saved_visibility: visibility.clone(),
             scratch_visibility: None,
+            shown_alone: None,
             scratch_doc: None,
             opened_import: None,
             visibility,
@@ -6458,6 +6482,7 @@ impl Session {
             drawing_scenes: Default::default(),
             saved_visibility: self.saved_visibility.clone(),
             scratch_visibility: Some(Box::new(self.visibility.clone())),
+            shown_alone: self.shown_alone.clone(),
             scratch_doc: Some(self.doc.clone()),
             dimension_values: self.dimension_values.clone(),
             opened_import: self.opened_import.clone(),
@@ -6699,6 +6724,7 @@ impl Session {
             drawing_scenes: Default::default(),
             saved_visibility: Default::default(),
             scratch_visibility: None,
+            shown_alone: None,
             scratch_doc: None,
             dimension_values: Default::default(),
             opened_import: None,
