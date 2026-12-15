@@ -49,6 +49,42 @@ patterns, faces) catches that kind; such cases go to solidcore's corpus.
 
 # Design loading
 
+## A saved model over the limit for its bodies fills that limit (2026-12-15)
+
+A saved model that does not fit its file keeps fewer states, and opening evaluates the features
+whose state was left out. The states were chosen within the room the bodies and the manifest have
+together (the design file limit and an eighth of it more: 288 MiB by default), but the bodies
+have a limit of their own, the design file limit (256 MiB). A choice whose bodies came out
+between the two was refused whole (`Encoded::cache`), and the choice was made again within half
+of what it had counted. Half of the room stayed empty.
+
+An assembly of 2,531 features (boxes and cylinders in 127 components, 647 bodies at its end)
+has a saved model of 323 MiB unpacked (35 MB deflated in the file). At the default limit its
+save kept 144 MiB, the states of 146 features, and every open evaluated the other 2,385 (the
+choice follows the times the evaluations took, so another save kept 131 or 134). The
+states are now chosen within the smaller of the two rooms (`encode_model_with_budget`), so their
+bodies fit the first time: the same save keeps 256 MiB, the states of 480 features, and the file
+goes from 17 MB to 29 MB.
+
+`solidcraft-cli bench-open` of that design as each build saves it at the default limit (read,
+take the model and evaluate what it left out, display meshes), three runs of each in turn, `ci`
+profile, a 4-core Xeon 2.3 GHz container with 15 GB, load average about 2:
+
+| Saved by | States kept | Features evaluated at open | Median | Range |
+|---|---:|---:|---:|---:|
+| Before | 146 | 2,385 | 42.2 s | 40.3-43.8 s |
+| After | 480 | 2,051 | 26.3 s | 21.5-27.7 s |
+
+For comparison, on the same machine: with no saved model the open evaluates all 2,531 features
+in 50 to 57 s, and with the limit raised to 1 GB (Preferences > General > Largest file to open,
+then a save) the file keeps every state (339 MB unpacked, a 36 MB file) and opens in 6 to 9 s
+with nothing evaluated.
+
+The features left out are still most of them: a state lists every body of the model at that
+point, so a state from early in the timeline needs the early form of nearly every body, and
+the slowest features come first whatever their states cost. What fits is bounded by the bodies'
+unpacked size, not by the size of the file.
+
 ## Taking a saved model: nothing done for every body of every state (2026-12-15)
 
 A saved state lists every body of the model at that point, so a design of 2,450 features and
