@@ -224,7 +224,14 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
         }
     };
     let max_raw = expanded_space.min(max_payload.saturating_add(cap));
-    let mut budget = max_raw;
+    // What the states are chosen within. The bodies have a limit of their own (`max_payload`),
+    // below the room for the bodies and the manifest together, and a choice counts both: chosen
+    // within the smaller, its bodies fit. Chosen within the larger, a choice whose bodies were
+    // over their limit was refused whole and made again within half, which left half of the room
+    // empty: a design of 2,531 features kept 144 of its 256 MiB, and so the states of 134
+    // features where 900 fit.
+    let room = max_raw.min(max_payload);
+    let mut budget = room;
     let mut why: Option<String> = None;
     // A body that did not survive the round-trip cannot be in a cache. The format keeps whole
     // states (each lists all of its bodies) and a body is no record of its own, so what can be
@@ -243,7 +250,7 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
                 Err(err) => {
                     why = Some(describe(&err));
                     let raw = manifest.len().saturating_add(data.len());
-                    budget = max_raw.min(next_budget(raw, &err));
+                    budget = room.min(next_budget(raw, &err));
                 }
             }
         }

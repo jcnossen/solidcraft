@@ -4751,6 +4751,32 @@ mod tests {
         assert_eq!(states(one.0 + one.1 - 1), None);
     }
 
+    /// The bodies of a model cache have a limit of their own (the design file limit), below the
+    /// room the bodies and the manifest have together. A model whose bodies are over it keeps the
+    /// states whose bodies fit it: the final state and the two slowest here. The states were
+    /// chosen within the larger room, the choice was refused for its bodies and made again within
+    /// half: that kept the final state alone, with room for two more left empty.
+    #[test]
+    fn a_model_cache_over_the_limit_for_its_bodies_fills_that_limit() {
+        let model = timeline_model();
+        let document = b"{}";
+        // The cache of the final state and the two slowest others, at its own size.
+        let pieces: Vec<Vec<(usize, usize)>> = (0..40).map(|i| vec![(i, BODY)]).collect();
+        let (three, _, _) = model.thinned(&pieces, 32 * BODY + BODY / 2).unwrap();
+        assert_eq!(kept_states(&three.records), vec![false, true, true, true]);
+        let (manifest, payload) = native_cache::encode_model(&three, document, usize::MAX).unwrap();
+        let (_, all) = native_cache::encode_model(&model, document, usize::MAX).unwrap();
+        // The limit: room for those three states' bodies and records, not for every state's bodies.
+        let limit = payload.len() + manifest.len();
+        assert!(all.len() > limit, "every state's bodies ({} bytes) are over the limit ({limit} bytes)", all.len());
+        crate::limits::test_cap::set(Some(limit));
+        let kept = native_cache::encode_model_with_budget(&model, document, usize::MAX, usize::MAX);
+        crate::limits::test_cap::set(None);
+        let (manifest, kept_payload) = kept.unwrap();
+        assert_eq!(kept_states(&serde_json::from_slice::<Value>(&manifest).unwrap()["model"]), vec![false, true, true, true]);
+        assert_eq!(kept_payload.len(), payload.len());
+    }
+
     /// A model whose bodies are all one part stores it once: its records, not its bodies, fill the
     /// room. When those of every state do not fit, the final state is still kept if it fits.
     #[test]
