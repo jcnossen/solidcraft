@@ -78,10 +78,17 @@ impl OpenSteps {
         // for geometry the signature does not cover.
         let signed = file.signed;
         // The app's open: another build's model is taken as it is, as a window's `doc.open` takes it.
-        let mut kept = OpenedEvaluation::find(path, file.content.as_deref(), saved.is_some() || signed || !super::reuse_kept(p)?, true);
+        // A model the file had no room for in full leaves features for every open to evaluate:
+        // this build keeps the whole one here the first time, and takes it from then on
+        // (`leaves_states_out`). Never an earlier build's then: the file's own is this build's.
+        let partial = saved.as_ref().is_some_and(super::leaves_states_out);
+        let mut kept =
+            OpenedEvaluation::find(path, file.content.as_deref(), (saved.is_some() && !partial) || signed || !super::reuse_kept(p)?, !partial);
         let kept_stale = kept.as_ref().is_some_and(|k| k.model.is_some() && !k.current);
-        let saved = saved.or_else(|| kept.as_mut().and_then(|k| k.model.take()));
-        let reused = kept.is_some() && saved.is_some();
+        // The model kept here comes before the file's partial one.
+        let kept_model = kept.as_mut().and_then(|k| k.model.take());
+        let reused = kept_model.is_some();
+        let saved = kept_model.or(saved);
         // The file's cache from another build is neither taken, shown nor compared with a kept
         // model taken: it is read only otherwise (#29815).
         if !reused {
@@ -231,7 +238,9 @@ impl OpenSteps {
         // the window keeps this build's, when it leaves the design as it was read.
         let (keep, keep_rebuilt) = match self.kept {
             Some(kept) if rebuild => (None, Some(kept.for_rebuild(self.disk))),
-            Some(kept) if evaluated && !self.kept_stale => (kept.prepare(&opened), None),
+            // Also an open that took the file's partial model and evaluated the features it
+            // left out: `prepare` keeps a model only when something was evaluated.
+            Some(kept) if !self.kept_stale => (kept.prepare(&opened), None),
             _ => (None, None),
         };
         // Another build's model that could not be taken after all (another check mode): the

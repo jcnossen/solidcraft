@@ -2609,8 +2609,16 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let disk = file.disk;
     let mut doc = file.doc;
     // The model this build kept the last time it had to rebuild this design, when the file keeps
-    // none it can take ([`OpenedEvaluation`]).
-    let kept = OpenedEvaluation::find(path, file.content.as_deref(), file.model.is_some() || file.signed || !reuse_kept(p)?, windowed);
+    // none it can take ([`OpenedEvaluation`]), or keeps one that leaves features for every open
+    // to evaluate ([`leaves_states_out`]): the whole model is then kept here, by this open or one
+    // before it. Never an earlier build's then: the file's own is this build's.
+    let partial = file.model.as_ref().is_some_and(leaves_states_out);
+    let kept = OpenedEvaluation::find(
+        path,
+        file.content.as_deref(),
+        (file.model.is_some() && !partial) || file.signed || !reuse_kept(p)?,
+        windowed && !partial,
+    );
     let checked = OpenChecks {
         report: if verify { file.report } else { None },
         chain: file.chain,
@@ -2657,7 +2665,8 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
                 provisional.disk = disk;
                 show(provisional);
             }
-            let saved = file.model.as_ref().or_else(|| kept.as_ref().filter(|k| k.current).and_then(|k| k.model.as_ref()));
+            // The whole model this build kept comes before the file's partial one.
+            let saved = kept.as_ref().filter(|k| k.current).and_then(|k| k.model.as_ref()).or(file.model.as_ref());
             Session::opened_validating(doc, saved, s.validation())
         }
         (None, None) => return Err(EngineError::Other(format!("{path}: the design could not be opened"))),
@@ -2707,6 +2716,20 @@ pub(super) fn stale_model_taken() -> bool {
     solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none()
 }
 
+/// Whether the model a file keeps leaves features for every open to evaluate: a file without room
+/// for every state keeps fewer (`SavedModel::thinned`), and a feature without its state is
+/// evaluated again when the design opens. (A failure saved without its state is evaluated again
+/// whatever keeps the model, so it does not count.) A design of 2,531 features whose file kept
+/// the states of 480 evaluated the other 2,051 at every open: the whole model is kept on this
+/// computer instead ([`OpenedEvaluation`]), where it has the room, and taken from then on.
+pub(super) fn leaves_states_out(model: &solidcraft_doc::SavedModel) -> bool {
+    model
+        .records
+        .get("features")
+        .and_then(Value::as_array)
+        .is_some_and(|features| features.iter().any(|f| f.get("state").is_none() && f.get("errored").and_then(Value::as_bool) != Some(true)))
+}
+
 /// `doc.open`'s `reuse_import` for a design: false neither takes nor keeps the model this build
 /// kept for it ([`OpenedEvaluation`]).
 pub(super) fn reuse_kept(p: &Value) -> Result<bool> {
@@ -2722,7 +2745,8 @@ pub(super) fn reuse_kept(p: &Value) -> Result<bool> {
 const OPENED_DESIGNS: &str = "opened-designs";
 
 /// The model this build evaluated for a design whose file keeps none it can take (another
-/// version saved it, or saved it without one): kept in the local import cache ([`import_cache`],
+/// version saved it, or saved it without one), or keeps one without room for every state
+/// ([`leaves_states_out`]): kept in the local import cache ([`import_cache`],
 /// disposable application data) the first time an open rebuilds the design, so every later open
 /// of the same design in this build takes it instead of rebuilding again. The design file is
 /// never written and the design is not changed: a save writes the model cache into the file as

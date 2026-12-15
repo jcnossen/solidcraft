@@ -67,6 +67,17 @@ fn max_part() -> usize {
 fn max_expanded() -> usize {
     max_step_part().saturating_add(max_design())
 }
+/// The saved model's bodies (`cache/bodies.bin`) a reader takes may be as large, unpacked, as an
+/// embedded STEP source may. They are always stored Deflate-compressed, to about a tenth, and
+/// the package as a whole stays within [`max_expanded`]: a file can make a reader unpack no more
+/// than it already could. A design file's own keep to the design file limit all the same
+/// (`native_cache::max_written_bodies`): an earlier build refuses a file whose bodies are over
+/// it. The model this computer keeps for a design it opened is not such a file, and takes the
+/// room a reader gives: a design of 2,531 features whose bodies are 323 MiB unpacked (35 MB
+/// deflated) keeps a fifth of its states in its file at most, and all of them here.
+fn max_model_bodies() -> usize {
+    max_step_part().max(max_design())
+}
 const MESH_MAGIC: &[u8; 8] = b"SCMESH01";
 const SHADED_MESH_MAGIC: &[u8; 8] = b"SCMESH02";
 const POINTS_MAGIC: &[u8; 8] = b"SCPNTS01";
@@ -291,7 +302,8 @@ fn part_limit(name: &str) -> usize {
     } else if name.ends_with(".mesh") {
         max_mesh_part()
     } else {
-        max_part()
+        let [_, model_bodies] = native_cache::ENTRIES;
+        if name == model_bodies { max_model_bodies() } else { max_part() }
     }
 }
 

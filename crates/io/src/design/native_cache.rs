@@ -25,6 +25,35 @@ pub(super) fn max_manifest() -> usize {
     MIN_MANIFEST.max(max_design() / 8)
 }
 
+thread_local! {
+    /// Whether this thread is writing an entry of this computer's own cache ([`with_local_room`]).
+    static LOCAL_ROOM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Puts [`LOCAL_ROOM`] back as it was when it goes, however the write ends.
+struct LocalRoom(bool);
+
+impl Drop for LocalRoom {
+    fn drop(&mut self) {
+        LOCAL_ROOM.set(self.0);
+    }
+}
+
+/// Run `write` (a container written on this thread) as an entry of this computer's own cache:
+/// the bodies of its saved model may take what a reader takes ([`super::max_model_bodies`]),
+/// where a design file's keep to the design file limit ([`max_written_bodies`]).
+pub(super) fn with_local_room<R>(write: impl FnOnce() -> R) -> R {
+    let _before = LocalRoom(LOCAL_ROOM.replace(true));
+    write()
+}
+
+/// The most the bodies of a saved model may take, unpacked, in what this thread writes: the
+/// design file limit in a design file, which an earlier build refuses a file over, and what a
+/// reader takes in an entry of this computer's own cache.
+fn max_written_bodies() -> usize {
+    if LOCAL_ROOM.get() { super::max_model_bodies() } else { max_design() }
+}
+
 /// The build that wrote a cache (recorded; earlier builds read only their own caches). A program
 /// that never set its commit (a test or an example, `crate::set_source_commit`) is a build of its
 /// own for each run, so it never takes the import caches of another build.
@@ -177,7 +206,7 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
     }
     let encoded = Encoded::of(model, document)?;
     let total = encoded.slices.iter().fold(0usize, |n, s| n.saturating_add(s.len()));
-    let max_payload = max_design();
+    let max_payload = max_written_bodies();
     let cap = max_manifest().min(max_payload);
     let describe = |err: &FitError| match err {
         FitError::Manifest(len) => format!("its manifest is {} MB, over the {} MB allowed", len >> 20, cap >> 20),
@@ -748,7 +777,7 @@ impl Encoded {
         let shares = parts.iter().map(|p| slice(*self.parts.get(*p).ok_or_else(|| invalid("display share"))?)).collect::<Result<Vec<_>>>()?;
         let stored = order.iter().map(|s| self.slices.get(*s).ok_or_else(|| invalid("cached body"))).collect::<Result<Vec<_>>>()?;
         let length = stored.iter().fold(0usize, |n, bytes| n.saturating_add(bytes.len()));
-        if length > max_design() || stored.len() > MAX_UNIQUE {
+        if length > max_written_bodies() || stored.len() > MAX_UNIQUE {
             return Err(invalid("model cache size"));
         }
         let mut data = Vec::with_capacity(length);
@@ -918,7 +947,7 @@ pub(super) fn read_manifest<R: Read + Seek>(reader: &mut PackageReader<R>, docum
 /// The model `manifest` ([`read_manifest`]) describes, its bodies decoded from `reader`'s
 /// payload.
 pub(super) fn decode_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, mut manifest: Value) -> Result<SavedModel> {
-    let data = reader.limited_part(PAYLOAD, max_design())?;
+    let data = reader.limited_part(PAYLOAD, super::max_model_bodies())?;
     if manifest.get("payload").and_then(Value::as_str) != Some(digest(&data).as_str()) {
         return Err(invalid("model cache payload key"));
     }

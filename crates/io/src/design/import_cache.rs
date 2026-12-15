@@ -257,7 +257,9 @@ impl ImportCache {
     /// If the normal writer cannot keep a model, leave no entry that would re-import on a hit.
     pub fn write(&self, key: &str, doc: &Document, model: &solidcraft_doc::SavedModel, reply: &Value) -> Result<()> {
         let path = self.path(key).ok_or_else(|| invalid("import cache key"))?;
-        let bytes = write_design_container_with_cache(doc, DesignCompression::Fast, None, Some(model))?;
+        // An entry here is this computer's own: its model takes the room a reader gives, so a
+        // design whose file has no room for every state keeps them all here.
+        let bytes = native_cache::with_local_room(|| write_design_container_with_cache(doc, DesignCompression::Fast, None, Some(model)))?;
         let mut reader = DesignContainerReader::new(Cursor::new(&bytes))?;
         if reader.reader.limited_part(native_cache::ENTRIES[0], native_cache::max_manifest()).is_err() {
             return Err(invalid("import model was not stored"));
