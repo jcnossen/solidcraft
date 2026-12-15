@@ -20,6 +20,32 @@ pub struct SavedModel {
     pub bodies: Vec<Body>,
 }
 
+/// The states a saved model holds ([`SavedModel::read_states`]), with what [`Model::adopt`]
+/// needs to find a body in them without visiting every body of every state: a state lists every
+/// body of the model at that point, so a design of 2,450 features and 2,480 bodies holds three
+/// million of them.
+struct SavedStates {
+    states: Vec<Arc<ModelState>>,
+    /// The saved bodies each state lists, as runs `[first, count]` of places in the records'
+    /// list, in the order of the state's bodies.
+    held: Vec<Vec<[usize; 2]>>,
+    /// The saved bodies of each feature, by their places in the records' list.
+    made_by: HashMap<u64, Vec<usize>>,
+}
+
+/// Where the saved body at place `k` of the records' list stands among the bodies of a state
+/// that lists `runs` ([`SavedStates::held`]).
+fn place_in(runs: &[[usize; 2]], k: usize) -> Option<usize> {
+    let mut offset = 0usize;
+    for &[first, count] in runs {
+        if k >= first && k - first < count {
+            return Some(offset.saturating_add(k - first));
+        }
+        offset = offset.saturating_add(count);
+    }
+    None
+}
+
 /// Records refer to these at most.
 const MAX_ITEMS: usize = 1_000_000;
 /// Bodies, sketches, surface sheets, sketch keys, named face points and pattern slots all states
@@ -1130,6 +1156,15 @@ impl SavedModel {
 
     /// The states the records hold, every record checked.
     fn states(&self) -> Result<Vec<Arc<ModelState>>> {
+        Ok(self.read_states(false)?.states)
+    }
+
+    /// [`Self::states`], with the saved bodies each state lists ([`SavedStates`]). With
+    /// `fast_blends`, every body that names no unchecked face has its blend faces unchecked
+    /// ([`kernel::rigor::with_fast_blend_faces`]), as a design opened with Certify geometry off
+    /// takes them: once for each saved body, before the states are made of them. Done for each
+    /// body of each state instead, it was over a third of opening a design of 2,450 features.
+    fn read_states(&self, fast_blends: bool) -> Result<SavedStates> {
         let bodies = &self.bodies_with_rounds()?;
         let records = &self.records;
         let list = |key: &str| records.get(key).and_then(Json::as_array).filter(|l| l.len() <= MAX_ITEMS).ok_or_else(|| bad("saved model: list"));
@@ -1270,6 +1305,16 @@ impl SavedModel {
             }
             model_bodies.push(b);
         }
+        // The bodies as the file keeps them, for what must not take the marking below (a frame
+        // member's built body).
+        let plain: Vec<Body> = if fast_blends { model_bodies.iter().map(|b| b.body.clone()).collect() } else { Vec::new() };
+        if fast_blends {
+            kernel::with_rigor(kernel::rigor::Rigor::Fast, || {
+                for b in &mut model_bodies {
+                    b.body = kernel::rigor::with_fast_blend_faces(b.body.clone());
+                }
+            });
+        }
         // Sheets made from surfaces: none in a model that holds none. Each one's weight is what it
         // costs to clone (its items and text), as a marking's is.
         let (mut surface_sheets, mut surface_weight) = (Vec::new(), Vec::new());
@@ -1398,20 +1443,27 @@ impl SavedModel {
         // All states of a loaded model share one `OriginFrames` cache (as evaluated states do),
         // so joint origin resolution on one state is reused across the timeline.
         let origin_frames = OriginFrames::default();
-        let built = kernel::map_on_threads(records, 16, |s: &Json| -> Result<ModelState> {
+        let built = kernel::map_on_threads(records, 16, |s: &Json| -> Result<(ModelState, Vec<[usize; 2]>)> {
             // Runs of consecutive indices, each within the list it indexes.
-            let ids = |key: &str, len: usize| -> Result<Vec<usize>> {
+            let runs_of = |key: &str, len: usize| -> Result<Vec<[usize; 2]>> {
                 let mut out = Vec::new();
+                let mut listed = 0usize;
                 for run in s.get(key).and_then(Json::as_array).ok_or_else(|| bad("saved model: state"))? {
                     let first = index(run.get(0), len)?;
                     let count = run.get(1).and_then(Json::as_u64).and_then(|n| usize::try_from(n).ok()).ok_or_else(|| bad("saved model: run"))?;
-                    if first.checked_add(count).is_none_or(|end| end > len) || out.len().saturating_add(count) > MAX_ITEMS {
+                    if first.checked_add(count).is_none_or(|end| end > len) || listed.saturating_add(count) > MAX_ITEMS {
                         return Err(bad("saved model: run"));
                     }
-                    out.extend(first..first + count);
+                    listed = listed.saturating_add(count);
+                    out.push([first, count]);
                 }
                 Ok(out)
             };
+            let ids = |key: &str, len: usize| -> Result<Vec<usize>> {
+                Ok(runs_of(key, len)?.into_iter().flat_map(|[first, count]| first..first.saturating_add(count)).collect())
+            };
+            let body_runs = runs_of("bodies", model_bodies.len())?;
+            let body_ids: Vec<usize> = body_runs.iter().flat_map(|&[first, count]| first..first.saturating_add(count)).collect();
             let field = |key: &str| parse(s.get(key));
             let invalid = |_| bad("saved model: state");
             let sketch_keys = key_sets.get(index(s.get("sketch_key_set"), key_sets.len())?).cloned().ok_or_else(|| bad("saved model: state"))?;
@@ -1430,7 +1482,7 @@ impl SavedModel {
                 dogbones: Default::default(),
                 origin_frames: origin_frames.clone(),
                 origin_failures: Default::default(),
-                bodies: ids("bodies", model_bodies.len())?.into_iter().filter_map(|i| model_bodies.get(i).cloned()).collect(),
+                bodies: body_ids.iter().filter_map(|&i| model_bodies.get(i).cloned()).collect(),
                 sketches: ids("sketches", sketches.len())?.into_iter().filter_map(|i| sketches.get(i).cloned()).collect(),
                 // A world state's alone: a model's own state has none.
                 sketch_copies: BTreeMap::new(),
@@ -1526,20 +1578,33 @@ impl SavedModel {
                 // A pre-identity cache cannot prove a member safe to rebuild, so re-evaluate.
                 let unmodified = record.get("unmodified").and_then(Json::as_bool).ok_or_else(|| bad("saved model: frame member identity"))?;
                 if unmodified {
-                    member.built = Some(
-                        st.bodies
-                            .iter()
-                            .find(|b| b.name == member.body && b.feature == member.feature)
-                            .ok_or_else(|| bad("saved model: frame member body"))?
-                            .body
-                            .clone(),
-                    );
+                    let at = st
+                        .bodies
+                        .iter()
+                        .position(|b| b.name == member.body && b.feature == member.feature)
+                        .ok_or_else(|| bad("saved model: frame member body"))?;
+                    // The body as the file keeps it, whatever was marked for this open.
+                    let kept = body_ids.get(at).and_then(|&k| plain.get(k));
+                    let body = match kept {
+                        Some(body) => body,
+                        None => &st.bodies.get(at).ok_or_else(|| bad("saved model: frame member body"))?.body,
+                    };
+                    member.built = Some(body.clone());
                 }
             }
-            Ok(st)
+            Ok((st, body_runs))
         });
-        let states = built.into_iter().map(|r| r.unwrap_or_else(|| Err(bad("saved model: state"))).map(Arc::new)).collect::<Result<Vec<_>>>()?;
-        Ok(states)
+        let (mut states, mut held) = (Vec::with_capacity(built.len()), Vec::with_capacity(built.len()));
+        for r in built {
+            let (state, runs) = r.unwrap_or_else(|| Err(bad("saved model: state")))?;
+            states.push(Arc::new(state));
+            held.push(runs);
+        }
+        let mut made_by: HashMap<u64, Vec<usize>> = HashMap::new();
+        for (k, b) in model_bodies.iter().enumerate() {
+            made_by.entry(b.feature).or_default().push(k);
+        }
+        Ok(SavedStates { states, held, made_by })
     }
 
     /// The kernel bodies with the rounds that made them ([`kernel::Body::rounds`]) as the records
@@ -1960,7 +2025,11 @@ impl Model {
         if has_modelled_tap(doc) && saved.records.get("tapped_thread_records").and_then(Json::as_u64) != Some(1) {
             return Err(bad("saved model: tapped thread records need reevaluation"));
         }
-        let mut states = saved.states()?;
+        // A model saved before a link kept its fast blend faces has no unchecked list. Opening
+        // it with Certify geometry off names those blend faces, so a later join takes their
+        // stated bounds. A certified design is left as it was saved.
+        let fast = kernel::rigor::for_design(doc.certify_geometry) == kernel::rigor::Rigor::Fast;
+        let SavedStates { mut states, held, made_by } = saved.read_states(fast)?;
         // A saved/thinned stock marker proves only record presence, not eligibility. Inspect
         // the originating feature before any retained certificate can be used for an export.
         if states
@@ -1973,19 +2042,6 @@ impl Model {
         let frame_bodies = Arc::new(std::sync::Mutex::new(FrameBodies::default()));
         for state in &mut states {
             Arc::make_mut(state).frame_bodies = Arc::downgrade(&frame_bodies);
-        }
-        // A model saved before a link kept its fast blend faces has no unchecked list. Opening
-        // it with Certify geometry off names those blend faces, so a later join takes their
-        // stated bounds. A certified design is left as it was saved.
-        if kernel::rigor::for_design(doc.certify_geometry) == kernel::rigor::Rigor::Fast {
-            kernel::with_rigor(kernel::rigor::Rigor::Fast, || {
-                for state in &mut states {
-                    let state = Arc::make_mut(state);
-                    for body in &mut state.bodies {
-                        body.body = kernel::rigor::with_fast_blend_faces(body.body.clone());
-                    }
-                }
-            });
         }
         let records = &saved.records;
         let index = |v: Option<&Json>, len: usize| {
@@ -2030,7 +2086,9 @@ impl Model {
         let mut exact = true;
         let mut prev = 0;
         let mut results = Vec::with_capacity(features.len());
-        let mut construction = HashMap::new();
+        // The saved bodies that are a base feature's own construction, by place in the records'
+        // list, with that feature.
+        let mut construction: BTreeMap<usize, u64> = BTreeMap::new();
         let mut prepared_states = std::collections::HashSet::new();
         // The pose-only features saved at the pose `doc` gives them: their results stand.
         let mut poses = HashMap::new();
@@ -2098,15 +2156,33 @@ impl Model {
                     &f.kind,
                     FeatureKind::Box { operation: Operation::NewBody, .. } | FeatureKind::Extrude { operation: Operation::NewBody, .. }
                 );
+                let runs = held.get(at).ok_or_else(|| bad("saved model: state"))?;
                 let current = states.get_mut(at).ok_or_else(|| bad("saved model: state"))?;
-                // Each state is prepared before its first shared clone. Record and NameCell
-                // identity prove this is still the original geometry and its exact names.
-                for body in &mut Arc::make_mut(current).bodies {
-                    let key = (body.body.solid_id(), body.names.id());
-                    if original && body.feature == f.id && before.body(&body.name).is_none() {
-                        construction.insert(key, f.id);
+                // Each state is prepared before its first shared clone. A saved body's place in
+                // the records' list is its record and its names (every state's copy of it shares
+                // both), so it proves this is still the original geometry and its exact names.
+                // Only the bodies this feature made and the constructions so far are looked at:
+                // looking at every body of every state was a fifth of opening a design of 2,450
+                // features.
+                if original {
+                    for &k in made_by.get(&f.id).map_or(&[][..], Vec::as_slice) {
+                        if let Some(body) = place_in(runs, k).and_then(|p| current.bodies.get(p))
+                            && before.body(&body.name).is_none()
+                        {
+                            construction.insert(k, f.id);
+                        }
                     }
-                    body.names.cached_construction = construction.get(&key).copied();
+                }
+                if !construction.is_empty() {
+                    let mut offset = 0usize;
+                    for &[first, count] in runs {
+                        for (&k, &made) in construction.range(first..first.saturating_add(count)) {
+                            if let Some(body) = Arc::make_mut(current).bodies.get_mut(offset.saturating_add(k - first)) {
+                                body.names.cached_construction = Some(made);
+                            }
+                        }
+                        offset = offset.saturating_add(count);
+                    }
                 }
             }
             // A state saved before its feature's kind named its family (`required_family`) is not
