@@ -352,6 +352,23 @@ open. A rebuild that changed the design (a body kept as saved), a design with
 unsaved changes and a file saved meanwhile are not kept; a save writes this build's
 model into the file, as before. `SOLIDCRAFT_NO_MODEL_CACHE` keeps none.
 
+### A design too large for its file keeps its whole model on this computer
+
+The bodies of a design file's model keep to the design file limit, unpacked (256 MiB by
+default): an earlier build refuses a file whose `cache/bodies.bin` is over it, whatever the
+file's own size. A design whose model needs more keeps fewer states in its file (above), and an
+open evaluates the features whose state was left out.
+
+The first open that does so keeps the whole model on this computer, with the reused imports,
+where an open that rebuilt a design keeps its model (`OpenedEvaluation`). An entry there is not
+a design file: its bodies may take what a reader takes, the size of an embedded STEP source
+(512 MiB by default; the package's expanded limit is unchanged, so a file can make a reader
+unpack no more than before). Every later open of the unchanged file with this build takes that
+model before the file's partial one, and evaluates nothing. The file is named by a digest of
+its parts without its caches, so saving it again with another model in it changes nothing; a
+changed design is another file, evaluates what its own model left out once, and is kept in
+turn. **Clear Reused Imports** removes the kept models with the imports.
+
 ## Review increments and kernel independence
 
 The implementation is split into the following review increments after the

@@ -49,6 +49,31 @@ patterns, faces) catches that kind; such cases go to solidcore's corpus.
 
 # Design loading
 
+## A design too large for its file opens from the whole model kept here (2026-12-15)
+
+The assembly of 2,531 features of the section below keeps the states of 480 features in its
+file at the default limit, because the bodies of a design file's model keep to the design file
+limit unpacked (an earlier build refuses a file over it). Every open evaluated the other 2,051.
+The first open now keeps the whole model on this computer (`OpenedEvaluation`, whose entries
+take bodies up to the size of an embedded STEP source), and every later open takes it and
+evaluates nothing (`docs/design-container.md`).
+
+`doc.open` of that design saved by this build at the default limit, through the engine alone (no
+display meshes), `ci` profile, a 4-core Xeon 2.3 GHz container with 15 GB, one run of each:
+
+| Open | Features evaluated | Time |
+|---|---:|---:|
+| First (keeps the whole model beside the open, 21.6 s on a thread of its own) | 2,063 | 33.5 s |
+| Second, a script's | 0 | 6.8 s |
+| Third, a window's | 0 | 6.8 s |
+| Fourth, in steps as the desktop app opens | 0 | 6.5 s |
+
+Before, each of the four evaluated about 2,090 features and took 24 to 27 s. The model opened
+is the same: the sum of the bodies' volumes is equal in all of them. The 6.5 to 6.8 s are the
+reading of two models, the file's partial one (which is then not used) and the kept whole one
+(339 MB of bodies), and the taking of the kept one; not reading the file's model when a whole
+one is kept is the next step.
+
 ## A saved model over the limit for its bodies fills that limit (2026-12-15)
 
 A saved model that does not fit its file keeps fewer states, and opening evaluates the features

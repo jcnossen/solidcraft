@@ -16,6 +16,8 @@ on:
   workflow_dispatch:
   push:
     branches: ["claude/**"]
+    # A push of documents alone builds nothing, and leaves a build that is running alone.
+    paths-ignore: ["docs/**", "**.md"]
 
 permissions:
   contents: read
