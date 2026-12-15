@@ -49,6 +49,38 @@ patterns, faces) catches that kind; such cases go to solidcore's corpus.
 
 # Design loading
 
+## Taking a saved model: nothing done for every body of every state (2026-12-15)
+
+A saved state lists every body of the model at that point, so a design of 2,450 features and
+2,480 bodies (`solidcraft-cli bench-agent --scale 2`) holds 3,062,905 bodies in its 2,450 states.
+Taking the saved model (`Model::adopt`) recomputed nothing and still walked all of them twice
+after the states were made:
+
+- With Certify geometry off, every body of every state was cloned and its faces read to mark its
+  blend faces unchecked. The states are made of 2,492 saved bodies: the marking is now done on
+  those, once each, before the states are made (`SavedModel::read_states`).
+- Every body of every state was looked up to set the construction mark of a base feature's body.
+  A saved body's place in the records' list is its record and its names, so only the bodies a base
+  feature made and the marks so far are looked at, through the runs each state lists.
+
+`solidcraft-cli bench-open` on that design saved with its model, the `evaluate` step (the model
+is taken, `adopted: true`, `recomputed: 0`), five runs of each build in turn, `ci` profile, a
+4-core Xeon 2.3 GHz container with 15 GB, load average under 2:
+
+| Build | Median | Range |
+|---|---:|---:|
+| Before | 3599 ms | 3063-4074 ms |
+| After | 2076 ms | 1931-2610 ms |
+
+No model changed: `solidcraft-cli eval` of the design as each build takes it gives the same 2,480
+bodies with the same measurements, apart from the times.
+
+What is left is the states themselves and the evaluation cache's records of what each feature
+changed, which still take every body of every state: a state is a list of its bodies by value,
+so 3 million bodies are cloned to make the states (2.4 GB at the peak of this open), and each
+feature's change is read against the whole state before it. Making the states share their
+bodies is the step that takes the square away; it is not done here.
+
 ## STEP import: a solid with voids decides its shells' sides on the volume estimate first (2026-12-12)
 
 A solid with voids certified every shell's volume sign with the kernel's enclosure
