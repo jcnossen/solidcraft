@@ -2716,18 +2716,12 @@ pub(super) fn stale_model_taken() -> bool {
     solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none()
 }
 
-/// Whether the model a file keeps leaves features for every open to evaluate: a file without room
-/// for every state keeps fewer (`SavedModel::thinned`), and a feature without its state is
-/// evaluated again when the design opens. (A failure saved without its state is evaluated again
-/// whatever keeps the model, so it does not count.) A design of 2,531 features whose file kept
+/// Whether the model a file keeps leaves features for every open to evaluate
+/// ([`solidcraft_io::saved_model_leaves_states_out`]). A design of 2,531 features whose file kept
 /// the states of 480 evaluated the other 2,051 at every open: the whole model is kept on this
 /// computer instead ([`OpenedEvaluation`]), where it has the room, and taken from then on.
 pub(super) fn leaves_states_out(model: &solidcraft_doc::SavedModel) -> bool {
-    model
-        .records
-        .get("features")
-        .and_then(Value::as_array)
-        .is_some_and(|features| features.iter().any(|f| f.get("state").is_none() && f.get("errored").and_then(Value::as_bool) != Some(true)))
+    solidcraft_io::saved_model_leaves_states_out(model)
 }
 
 /// `doc.open`'s `reuse_import` for a design: false neither takes nor keeps the model this build

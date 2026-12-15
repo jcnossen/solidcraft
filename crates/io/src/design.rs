@@ -1642,11 +1642,23 @@ pub struct DesignFile {
     /// evaluates the design from its timeline, since the signature does not cover it. Never the
     /// design's model, never compared with or kept, and `None` for an unsigned file.
     pub shown: Option<solidcraft_doc::SavedModel>,
-    /// What the design was read from, as a digest, when the file keeps no model this build takes
-    /// and is not signed: what names the model a build keeps for it
-    /// ([`ImportCache::design_key`]). `None` otherwise, and for a container whose parts cannot be
-    /// read again.
+    /// What the design was read from, as a digest, when the file keeps no model this build takes,
+    /// or one without every state ([`saved_model_leaves_states_out`]), and is not signed: what
+    /// names the model a build keeps for it ([`ImportCache::design_key`]). `None` otherwise, and
+    /// for a container whose parts cannot be read again.
     pub content: Option<String>,
+}
+
+/// Whether the model a file keeps leaves features for every open to evaluate: a file without room
+/// for every state keeps fewer (`SavedModel::thinned`), and a feature without its state is
+/// evaluated again when the design opens. A failure saved without its state is evaluated again
+/// whatever keeps the model, so it does not count.
+pub fn saved_model_leaves_states_out(model: &solidcraft_doc::SavedModel) -> bool {
+    model
+        .records
+        .get("features")
+        .and_then(Value::as_array)
+        .is_some_and(|features| features.iter().any(|f| f.get("state").is_none() && f.get("errored").and_then(Value::as_bool) != Some(true)))
 }
 
 /// The digest of what a design was read from (`read`: its file's bytes for a plain JSON design,
@@ -1825,8 +1837,10 @@ fn read_design_file_for(
     }
     let chain = reader.provenance_chain();
     let report = if verify { reader.provenance() } else { None };
-    // Only when an open looks for a model kept for the design ([`DesignFile::content`]).
-    let read = if model.is_none() && !signed { reader.content_digest().ok() } else { None };
+    // Only when an open looks for a model kept for the design ([`DesignFile::content`]): the
+    // file keeps none this build takes, or one that leaves features for every open to evaluate.
+    let partial = model.as_ref().is_some_and(saved_model_leaves_states_out);
+    let read = if (model.is_none() || partial) && !signed { reader.content_digest().ok() } else { None };
     let doc = reader.read_document()?;
     let content = read.map(|read| content_digest(&read, &doc));
     // Read the same open file, after notifying the caller of its preview. The container
