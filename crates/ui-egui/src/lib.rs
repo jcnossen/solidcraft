@@ -1819,6 +1819,9 @@ impl SolveApp {
         };
         easyprint_ui::install(&mut app);
         forms_prototype::startup(&mut app);
+        // Before a design opens or is saved: where a large design's model is kept, as the
+        // preferences say when none are stored yet (`load_prefs` applies stored ones).
+        prefs::apply_kept_models_place(&app.preferences);
         app
     }
 
@@ -2232,6 +2235,7 @@ impl SolveApp {
         prefs::apply_sketch_limit(&self.preferences);
         // Before a file given at start is read: whether its parts are healed (#17689).
         prefs::apply_tolerance_heal(&self.preferences);
+        prefs::apply_kept_models_place(&self.preferences);
         // Saved before the theme was a preference: the Dark/Light flag says which.
         if v.get("preferences").and_then(|p| p.get("theme")).is_none() {
             self.preferences.theme = if self.ui.dark { "dark" } else { "light" }.into();

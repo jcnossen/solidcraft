@@ -207,6 +207,7 @@ pub(crate) use file::NAMES_MESSAGE;
 pub(crate) use file::READER_MESSAGE;
 pub(crate) use file::UP_MESSAGE;
 pub(crate) use file::import::realign_imports;
+pub use file::keep_models_beside_designs;
 pub(crate) use file::mesh_crease_angle;
 pub(crate) use file::names_form;
 pub use file::open_steps::OpenSteps;

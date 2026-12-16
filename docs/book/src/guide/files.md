@@ -135,6 +135,15 @@ removing the oldest first, in SolidCraft's data folder across updates. Preferenc
 **Reuse imports I've opened before** is on by default; turn it off to import every time,
 or use **Clear** beside it to remove cached imports without forgetting stand-up answers.
 
+A very large design (thousands of features) can be too large to keep its whole model in its own
+file. SolidCraft then keeps the whole model in a file beside the design, named after it with
+`.cache` added (`bracket.sc.cache`), so the design opens without rebuilding its features. The
+file is written when the design is opened or saved, and you can delete it at any time: the next
+open rebuilds what is missing and writes it again. You do not need to share it with the design.
+Preferences › Design › **Keep a large design's model in a file beside it** is on by default;
+turn it off to keep these models in SolidCraft's data folder instead, where they also go when
+the design's folder cannot be written.
+
 Every imported file (STEP, IGES, 3MF, STL, OBJ, glTF or OpenUSD) comes in as a new component named after the
 file, so its bodies never mix with yours. A STEP assembly keeps its structure: its parts and
 sub-assemblies become nested components, and a part used several times is one component with an

@@ -365,9 +365,60 @@ a design file: its bodies may take what a reader takes, the size of an embedded 
 (512 MiB by default; the package's expanded limit is unchanged, so a file can make a reader
 unpack no more than before). Every later open of the unchanged file with this build takes that
 model before the file's partial one, and evaluates nothing. The file is named by a digest of
-its parts without its caches, so saving it again with another model in it changes nothing; a
-changed design is another file, evaluates what its own model left out once, and is kept in
-turn. **Clear Reused Imports** removes the kept models with the imports.
+its parts without its caches, so saving it again with another model in it changes nothing.
+**Clear Reused Imports** removes the kept models with the imports.
+
+A save keeps the whole model too. A changed design is another file, with another name for its
+model. Before, only an open kept the whole model, so each save of such a design left its next
+open to evaluate every feature whose state the file had no room for. A save whose file keeps
+fewer states than the model has (`take_last_cache_thinned`) now keeps the whole model under the
+name the open of the written file gives it (`written_design_content`), on a thread of its own:
+the save does not wait for it, and an open that comes before it ends waits for it. A signed
+file, a file saved without its model cache and a model whose checks still run keep none.
+
+### The kept model goes beside the design
+
+In the window, the whole model of a design whose file has no room for it goes in a file beside
+the design, `<design file>.cache` (`ImportCache::beside`, Preferences › Design › **Keep a large
+design's model in a file beside it**, on by default). It then stays with the design's folder:
+the budget of the reused imports never evicts it, and it is seen and deleted where the design
+is. The file is an entry of the local cache as it is: disposable, and never part of the design.
+A design opened without it evaluates what its own file does not keep, and writes it again. Only
+such a design gets the file: the model kept for a design whose file keeps none this build takes
+(another version saved it) stays in the data folder, so opening designs does not leave a file
+beside each of them.
+
+The file is read first and written first. SolidCraft's data folder keeps the model, as before,
+when the file beside the design cannot be written: a folder that is read-only, or a file of
+that name that SolidCraft did not write, which is never replaced. The data folder is also read
+when the file beside the design does not hold the model of the design as it is. With the
+preference off, only the data folder is used. A script's or the CLI's open never writes beside a
+design (`keep_models_beside_designs` is off until a window asks for it), and a process told
+where to keep its imports (`use_import_cache_dir`, the tests) keeps the models there.
+
+The name of a kept model holds the design's path. A design moved or copied with its `.cache`
+file does not take that file's model: it is evaluated once at its new place, and the file is
+written again.
+
+### The bodies are compressed and unpacked on every thread
+
+`cache/bodies.bin` is one raw Deflate stream, as before, but a save makes it in pieces of 4 MiB
+of the unpacked bytes, each compressed on a thread of its own and ended on a byte boundary (a
+sync flush), the last piece ending the stream (`deflate_pieces`). The pieces joined are a stream
+any inflater reads from end to end, so an earlier build reads the part as it always has. The
+manifest lists the pieces (`pieces`: each as its length in the stream and the length it unpacks
+to); a reader that finds the list unpacks the pieces side by side (`inflate_pieces`), and reads
+the one stream when the list is absent or does not fit the part. A piece does not look back
+into the piece before it, which costs a fraction of a percent of the packed size.
+
+The stream is made once. Before, a save compressed the bodies twice on one thread: once only to
+measure whether they fit the file, and once to write them. The stream that is measured is now
+the one that is written (`Writer::part_deflated`), and the payload's SHA-256 is worked out
+beside it. The digests of the bodies' slices are worked out side by side too.
+
+A model read from the local cache was adopted twice: once where the entry was read, only to
+check it, and once by the open. It is adopted once, by the open, which checks every feature's
+fingerprint and saved state against the design it read and evaluates what does not match.
 
 ## Review increments and kernel independence
 

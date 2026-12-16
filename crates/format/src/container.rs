@@ -194,6 +194,45 @@ impl Writer {
         Ok(())
     }
 
+    /// Add a part from the raw Deflate stream the caller made of it (`deflated`, the stream of
+    /// `bytes`): stored as that stream, not compressed again. A large part's stream is made on
+    /// several threads, and a caller that had to compress the part to know its size keeps the
+    /// stream instead of compressing twice. The entry reads back as `bytes` with any reader, as a
+    /// part [`Writer::part`] compressed does. A part or a stream of 4 GiB or more, and a name that
+    /// is not plain ASCII, are compressed here instead.
+    pub fn part_deflated(&mut self, name: &str, bytes: &[u8], deflated: &[u8]) -> Result<(), FormatError> {
+        let (Ok(len), Ok(packed), Ok(name_len)) = (u32::try_from(bytes.len()), u32::try_from(deflated.len()), u16::try_from(name.len())) else {
+            return self.part(name, bytes, true);
+        };
+        if !name.is_ascii() {
+            return self.part(name, bytes, true);
+        }
+        if bytes.len() > (self.limits.part_limit)(name) {
+            return Err(invalid("part too large"));
+        }
+        if self.names.contains(name) {
+            return Ok(());
+        }
+        if self.limits.cancelled.is_some_and(|cancelled| cancelled()) {
+            return Err(FormatError::Cancelled);
+        }
+        let expanded = self.expanded_with(bytes.len())?;
+        // The stream as the one entry of a container of its own, which the writer copies as it
+        // is stored ([`Writer::blob_reusing`] copies a blob the same way).
+        let archive = one_deflated_entry(name, name_len, len, packed, crc32fast::hash(bytes), deflated);
+        let mut source = zip::ZipArchive::new(Cursor::new(archive)).map_err(invalid)?;
+        let entry = source.by_index_raw(0).map_err(invalid)?;
+        self.zip.raw_copy_file(entry).map_err(invalid)?;
+        self.names.insert(name.to_owned());
+        self.expanded = expanded;
+        if let Some((include, parts)) = &mut self.tracked
+            && include(name)
+        {
+            parts.push(PartDigest { name: name.to_owned(), len: bytes.len() as u64, digest: sha256(bytes) });
+        }
+        Ok(())
+    }
+
     /// Check the budget for a new part without changing the writer on refusal.
     fn expanded_with(&self, size: usize) -> Result<usize, FormatError> {
         let expanded = self.expanded.checked_add(size).ok_or_else(|| invalid("expanded size overflow"))?;
@@ -313,6 +352,50 @@ impl Writer {
         self.zip.raw_copy_file(file).map_err(invalid)?;
         Ok(true)
     }
+}
+
+/// A container holding one entry, `name`, whose stored bytes are the raw Deflate stream
+/// `deflated` of `len` bytes with CRC-32 `crc`: a local header, the stream, the directory and
+/// its end record, with the time a part written here has (1 January 1980).
+fn one_deflated_entry(name: &str, name_len: u16, len: u32, packed: u32, crc: u32, deflated: &[u8]) -> Vec<u8> {
+    const VERSION: u16 = 20;
+    const DEFLATED: u16 = 8;
+    const TIME: u16 = 0;
+    const DATE: u16 = 0x0021;
+    let mut out = Vec::with_capacity(deflated.len() + 2 * name.len() + 128);
+    let entry = |out: &mut Vec<u8>| {
+        for field in [VERSION, 0, DEFLATED, TIME, DATE] {
+            out.extend_from_slice(&field.to_le_bytes());
+        }
+        for field in [crc, packed, len] {
+            out.extend_from_slice(&field.to_le_bytes());
+        }
+        // The name's length, and no extra field.
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+    };
+    out.extend_from_slice(b"PK\x03\x04");
+    entry(&mut out);
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(deflated);
+    let directory = out.len();
+    out.extend_from_slice(b"PK\x01\x02");
+    out.extend_from_slice(&VERSION.to_le_bytes());
+    entry(&mut out);
+    // No comment, disk 0, no attributes, and the entry at the start.
+    out.extend_from_slice(&[0u8; 2 + 2 + 2 + 4 + 4]);
+    out.extend_from_slice(name.as_bytes());
+    let size = out.len() - directory;
+    out.extend_from_slice(b"PK\x05\x06");
+    // Disk 0 holds the directory, of one entry.
+    out.extend_from_slice(&[0u8; 4]);
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    // Both fit: the stream and the name do ([`Writer::part_deflated`]).
+    out.extend_from_slice(&u32::try_from(size).unwrap_or(u32::MAX).to_le_bytes());
+    out.extend_from_slice(&u32::try_from(directory).unwrap_or(u32::MAX).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
 }
 
 /// Whether `part` reads back as exactly `bytes`, to its end, which is where its CRC-32 is checked:
@@ -456,6 +539,29 @@ impl<R: Read + Seek> Reader<R> {
     pub fn limited_part(&mut self, name: &str, limit: usize) -> Result<Vec<u8>, FormatError> {
         let part = self.zip.by_name(name).map_err(|e| invalid(format!("required part `{name}`: {e}")))?;
         read_limited(part, limit)
+    }
+
+    /// The raw Deflate stream of part `name` as it is stored, with the length it unpacks to, for a
+    /// caller that unpacks it itself (a piece at a time on several threads). `None` for a part
+    /// stored another way, and for one that unpacks to more than `limit` bytes or whose stream is
+    /// longer than that: [`Self::limited_part`] reads or refuses those.
+    pub fn deflated_part(&mut self, name: &str, limit: usize) -> Option<(Vec<u8>, usize)> {
+        let index = self.zip.index_for_name(name)?;
+        let (len, packed) = {
+            let part = self.zip.by_index_raw(index).ok()?;
+            if part.encrypted() || part.compression() != zip::CompressionMethod::Deflated {
+                return None;
+            }
+            (usize::try_from(part.size()).ok()?, usize::try_from(part.compressed_size()).ok()?)
+        };
+        if len > limit || packed > limit {
+            return None;
+        }
+        let mut stream = Vec::new();
+        stream.try_reserve_exact(packed).ok()?;
+        let part = self.zip.by_index_raw(index).ok()?;
+        part.take(packed as u64 + 1).read_to_end(&mut stream).ok()?;
+        (stream.len() == packed).then_some((stream, len))
     }
 
     /// The part at this place in the container ([`Self::indexed_part_names`]), at most `limit` bytes.

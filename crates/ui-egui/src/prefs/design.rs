@@ -282,6 +282,14 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     forget_stand_up(app);
                 }
             });
+            // A large design's model goes in a file beside the design, or in the data folder.
+            ui.horizontal_wrapped(|ui| {
+                let response = setting::model_cache_beside_design(app, ui);
+                crate::scenario::publish_target("prefs:model_cache_beside_design", response.rect);
+                if !crate::ui_kit::settings_search::suppress_chrome(ui) {
+                    ui_kit::help_icon(ui, tr!(app, "prefs.model_cache_beside_design_help"));
+                }
+            });
             ui.horizontal_wrapped(|ui| {
                 let reuse = setting::reuse_imports(app, ui).on_hover_text(tr!(app, "prefs.reuse_imports_note"));
                 crate::scenario::publish_handle("prefs:reuse_imports", reuse.rect.center());

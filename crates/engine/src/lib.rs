@@ -108,6 +108,7 @@ pub use cmd::extrude_reach;
 pub use cmd::feature_to_object_target;
 pub use cmd::find_command;
 pub use cmd::joinable_body;
+pub use cmd::keep_models_beside_designs;
 pub use cmd::marked_body;
 pub use cmd::motion::AutomaticExplode;
 pub use cmd::motion_warm::{WarmStart, study_step_copy, warm_start_after};

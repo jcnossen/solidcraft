@@ -1548,6 +1548,13 @@ pub fn apply_tolerance_heal(p: &Prefs) {
     solidcraft_engine::kernel::set_heals_tolerance_defects(p.heal_tolerance_defects);
 }
 
+/// The model made of a design whose file has no room for it is kept, from now on, beside the
+/// design or in SolidCraft's data folder, as the preference says (Preferences › Design ›
+/// `model_cache_beside_design`). A model already kept stays where it is.
+pub fn apply_kept_models_place(p: &Prefs) {
+    solidcraft_engine::keep_models_beside_designs(p.model_cache_beside_design);
+}
+
 /// Perspective view's default field of view (about 34°), in radians.
 const PERSPECTIVE_FOV: f64 = 0.6;
 
@@ -2112,6 +2119,7 @@ impl Snapshot {
         sync_surface_analysis(app);
         crate::render_workspace::apply_memory_policy(app);
         apply_tolerance_heal(&app.preferences);
+        apply_kept_models_place(&app.preferences);
         app.preferences.stand_up_answers = stand_up_answers;
         app.preferences.touchscreen_navigation_set_by_user = touch_set_by_user;
         app.preferences.touchscreen_navigation |= pen_turned_touch_on;
@@ -2419,6 +2427,7 @@ fn defaults(app: &mut SolveApp, page: usize) {
     sync_surface_analysis(app);
     crate::render_workspace::apply_memory_policy(app);
     apply_tolerance_heal(&app.preferences);
+    apply_kept_models_place(&app.preferences);
     if app.preferences.default_units != units {
         default_units_changed(app);
     }
@@ -2529,6 +2538,7 @@ pub fn apply(app: &mut SolveApp, ctx: &egui::Context) {
     apply_file_limits(&app.preferences);
     apply_sketch_limit(&app.preferences);
     apply_tolerance_heal(&app.preferences);
+    apply_kept_models_place(&app.preferences);
     // The viewport's display quality (an unknown saved value draws at Normal).
     let quality = solidcraft_engine::doc::display_quality::DisplayQuality::parse(&app.preferences.display_quality).unwrap_or_default();
     solidcraft_engine::doc::display_quality::set_current(quality);
@@ -5560,6 +5570,7 @@ fn apply_preferences(app: &mut SolveApp, new: Prefs, p: &serde_json::Value) -> R
     apply_file_limits(&app.preferences);
     apply_sketch_limit(&app.preferences);
     apply_tolerance_heal(&app.preferences);
+    apply_kept_models_place(&app.preferences);
     if units_changed {
         default_units_changed(app);
     }

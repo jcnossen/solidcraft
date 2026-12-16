@@ -1487,6 +1487,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `maya_horizontal_zoom`: Maya Alt+right drag zooms horizontally (right in, left out), default `true`; `false` restores vertical drag zoom. Other presets and the fixed Zoom tool are unchanged.
 - `mcp_compact` (default false): compact tool output for agents bridged to this app through the MCP server (Preferences › AI › Agents through MCP; the server reads it with `mcp.options`; [MCP compact output](mcp.md#compact-output))
 - `middle_double_click` (`home` (default), `fit`, `off`)
+- `model_cache_beside_design` (default true: the whole model of a design whose file has no room for it is kept in `<design file>.cache` beside the design, so every later open takes it instead of rebuilding the design; the file is disposable and is made again when it is deleted or the design changes. False: the model is kept in SolidCraft's data folder on this computer, where it also goes when the design's folder cannot be written. A script's or the CLI's open never writes beside a design)
 - `msaa`
 - `my_library_folder` (default the `libraries` folder in SolidCraft's data folder; empty in the web app, which has no My Library): the folder new libraries are saved to, used right after the built-in library; a folder outside the caller's allowed folders is refused, #12982
 - `nav` (`fusion`, `right-drag-orbit`, `solidworks`, `creo`, `catia`, `inventor`, `alias`, `maya`, `blender`, `tinkercad`, `openscad`, `touchpad`)

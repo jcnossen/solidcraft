@@ -146,6 +146,17 @@ pub fn take_last_cache_partial() -> Option<String> {
     LAST_CACHE_PARTIAL.with(|r| r.borrow_mut().take())
 }
 
+thread_local! {
+    static LAST_CACHE_THINNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the last write on this thread kept fewer states in the model cache than the model
+/// has, for the room a file gives them ([`SavedModel::thinned`]): the save then keeps the whole
+/// model on this computer for the next open ([`super::written_design_content`]).
+pub fn take_last_cache_thinned() -> bool {
+    LAST_CACHE_THINNED.with(|thinned| thinned.replace(false))
+}
+
 /// Counts bytes written without allocating a compressed output buffer.
 struct ByteCount(usize);
 
@@ -176,6 +187,134 @@ pub(super) fn deflated_len(bytes: &[u8], entry: &str) -> Result<usize> {
     Ok(counter.0)
 }
 
+/// The bytes of a part compressed on their own, as one piece of the part's Deflate stream.
+const PIECE: usize = 4 << 20;
+/// A stream names at most this many pieces (a part of 4 TiB).
+const MAX_PIECES: usize = 1 << 20;
+
+/// A part's raw Deflate stream, made a piece at a time ([`deflate_pieces`]).
+struct Deflated {
+    stream: Vec<u8>,
+    /// Each piece's length in the stream and the length it unpacks to.
+    pieces: Vec<[usize; 2]>,
+}
+
+/// `bytes` as one raw Deflate stream at `level`, made on several threads: `bytes` are cut in
+/// pieces of [`PIECE`] bytes, each compressed on its own and ended on a byte boundary (a sync
+/// flush), the last one ending the stream. The pieces joined are one stream that any inflater
+/// reads from end to end; a reader that knows where each piece starts unpacks them side by side
+/// ([`inflate_pieces`]). A piece does not look back into the one before it, which costs a
+/// thousandth of the size at most. `None` when a worker is lost or the compressor fails.
+fn deflate_pieces(bytes: &[u8], level: u32) -> Option<Deflated> {
+    let cut: Vec<&[u8]> = if bytes.is_empty() { vec![bytes] } else { bytes.chunks(PIECE).collect() };
+    let last = cut.len().saturating_sub(1);
+    let jobs: Vec<(&[u8], bool)> = cut.into_iter().enumerate().map(|(i, piece)| (piece, i == last)).collect();
+    let made = solidcraft_kernel::map_on_threads(&jobs, 16, |&(piece, last)| deflate_piece(piece, level, last));
+    let mut stream = Vec::new();
+    let mut pieces = Vec::with_capacity(made.len());
+    for (packed, (piece, _)) in made.into_iter().zip(&jobs) {
+        let packed = packed.flatten()?;
+        pieces.push([packed.len(), piece.len()]);
+        stream.extend_from_slice(&packed);
+    }
+    Some(Deflated { stream, pieces })
+}
+
+/// One piece of a raw Deflate stream: `piece` compressed from an empty window, ended on a byte
+/// boundary with the stream left open, or with the stream's end for the `last` piece.
+fn deflate_piece(piece: &[u8], level: u32, last: bool) -> Option<Vec<u8>> {
+    let mut compress = flate2::Compress::new(flate2::Compression::new(level), false);
+    let flush = if last { flate2::FlushCompress::Finish } else { flate2::FlushCompress::Sync };
+    let mut out = Vec::with_capacity(piece.len() / 4 + 1024);
+    loop {
+        let read = usize::try_from(compress.total_in()).ok()?;
+        if out.capacity() - out.len() < 1024 {
+            out.reserve((piece.len() / 8).max(64 << 10));
+        }
+        let written = out.len();
+        let status = compress.compress_vec(piece.get(read..)?, &mut out, flush).ok()?;
+        let all_read = usize::try_from(compress.total_in()).ok()? == piece.len();
+        match status {
+            flate2::Status::StreamEnd => return Some(out),
+            // A flush is done once everything is read and the output was not filled to its end.
+            _ if !last && all_read && out.len() < out.capacity() => return Some(out),
+            // Nothing read and nothing written, with room for both: the compressor is stuck.
+            _ if usize::try_from(compress.total_in()).ok()? == read && out.len() == written && out.len() < out.capacity() => return None,
+            _ => {}
+        }
+    }
+}
+
+/// The SHA-256 of a payload and its Deflate stream ([`deflate_pieces`]), worked out side by side.
+fn digest_and_deflate(data: &[u8], level: u32) -> Result<(String, Deflated)> {
+    enum Done {
+        Digest(String),
+        Deflated(Option<Deflated>),
+    }
+    let mut done = solidcraft_kernel::map_on_threads(&[true, false], 2, |digest_it| {
+        if *digest_it { Done::Digest(digest(data)) } else { Done::Deflated(deflate_pieces(data, level)) }
+    })
+    .into_iter();
+    match (done.next().flatten(), done.next().flatten()) {
+        (Some(Done::Digest(digest)), Some(Done::Deflated(Some(deflated)))) => Ok((digest, deflated)),
+        _ => Err(invalid("model cache compression")),
+    }
+}
+
+/// A part of `len` bytes from its Deflate `stream` and the `pieces` the stream was made in
+/// ([`deflate_pieces`]), each unpacked on a thread of its own. `None` when the pieces are not the
+/// stream's (their lengths do not add up, or one does not unpack to its length): the caller then
+/// reads the part as any other, which reads or refuses it. What comes out is checked by the
+/// caller against the payload's digest, as a part read whole is.
+fn inflate_pieces(stream: &[u8], len: usize, pieces: &[[usize; 2]]) -> Option<Vec<u8>> {
+    if pieces.is_empty() || pieces.len() > MAX_PIECES {
+        return None;
+    }
+    let (mut packed, mut unpacked) = (0usize, 0usize);
+    for [p, u] in pieces {
+        packed = packed.checked_add(*p)?;
+        unpacked = unpacked.checked_add(*u)?;
+    }
+    if packed != stream.len() || unpacked != len {
+        return None;
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).ok()?;
+    out.resize(len, 0u8);
+    let done = {
+        let mut jobs = Vec::with_capacity(pieces.len());
+        let (mut from, mut to) = (stream, out.as_mut_slice());
+        for &[p, u] in pieces {
+            let (piece, rest) = from.split_at_checked(p)?;
+            from = rest;
+            let (target, rest) = to.split_at_mut_checked(u)?;
+            to = rest;
+            jobs.push((piece, std::sync::Mutex::new(target)));
+        }
+        solidcraft_kernel::map_on_threads(&jobs, 16, |(piece, target)| target.lock().is_ok_and(|mut target| inflate_piece(piece, &mut target)))
+    };
+    done.into_iter().all(|ok| ok == Some(true)).then_some(out)
+}
+
+/// Unpack one piece of a raw Deflate stream into exactly `to`.
+fn inflate_piece(piece: &[u8], to: &mut [u8]) -> bool {
+    let mut inflate = flate2::Decompress::new(false);
+    loop {
+        let (Ok(read), Ok(written)) = (usize::try_from(inflate.total_in()), usize::try_from(inflate.total_out())) else { return false };
+        if written == to.len() {
+            return true;
+        }
+        let (Some(input), Some(output)) = (piece.get(read..), to.get_mut(written..)) else { return false };
+        match inflate.decompress(input, output, flate2::FlushDecompress::None) {
+            Ok(flate2::Status::StreamEnd) => return usize::try_from(inflate.total_out()).is_ok_and(|n| n == to.len()),
+            // Nothing read and nothing written: the piece ends before its bytes are all there.
+            Ok(_) if inflate.total_in() == read as u64 && inflate.total_out() == written as u64 => return false,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+}
+
 /// Which size limit prevented keeping a model cache candidate.
 enum FitError {
     Manifest(usize),
@@ -191,6 +330,24 @@ pub(super) fn encode_model(model: &SavedModel, document: &[u8], space: usize) ->
     encode_model_with_budget(model, document, space, space)
 }
 
+/// [`encode_model_packed`]'s manifest and payload.
+#[cfg(test)]
+pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file_space: usize, expanded_space: usize) -> Result<(Vec<u8>, Vec<u8>)> {
+    encode_model_packed(model, document, file_space, expanded_space).map(|packed| (packed.manifest, packed.payload))
+}
+
+/// A model cache as a container keeps it: its manifest, its payload (the bodies), and the
+/// payload's Deflate stream. The stream is made once, a piece at a time on several threads
+/// ([`deflate_pieces`]): its length is what the file's room is checked against, and it is what
+/// the container stores ([`solidcraft_format::container::Writer::part_deflated`]). The payload was
+/// compressed on one thread to measure it and again to write it: half of a save of a design of
+/// 2,531 features went to the measuring alone.
+pub(super) struct Packed {
+    pub(super) manifest: Vec<u8>,
+    pub(super) payload: Vec<u8>,
+    pub(super) deflated: Vec<u8>,
+}
+
 /// Encode a saved model within `file_space` compressed bytes on disk and `expanded_space`
 /// uncompressed bytes in the reader's expanded-package budget (#18815). Identical bodies (the
 /// same part placed many times) are stored once; a placed copy of a part records the part and its
@@ -200,7 +357,7 @@ pub(super) fn encode_model(model: &SavedModel, document: &[u8], space: usize) ->
 /// drop the whole cache: the states that hold it are left out (a state lists all its bodies), the
 /// note of what was left out is [`take_last_cache_partial`], and an error naming the body, its
 /// feature and why ([`take_last_cache_refusal`]) only when the final state holds it (#21610).
-pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file_space: usize, expanded_space: usize) -> Result<(Vec<u8>, Vec<u8>)> {
+pub(super) fn encode_model_packed(model: &SavedModel, document: &[u8], file_space: usize, expanded_space: usize) -> Result<Packed> {
     if solidcraft_kernel::persistent_cache_backend().is_none() {
         return Err(invalid("model cache disabled after an explicit kernel override"));
     }
@@ -221,7 +378,8 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
     // Check unpacked reader limits first (manifest cap, payload part limit, and expanded-package
     // limit) so the container never fails `expanded package too large` on open, then check the
     // on-disk budget against Deflate-compressed bytes (#18815).
-    let check_fits = |manifest: &[u8], payload: &[u8]| -> Result<std::result::Result<(), FitError>> {
+    let check_fits = |packed: &Packed| -> Result<std::result::Result<(), FitError>> {
+        let (manifest, payload) = (&packed.manifest, &packed.payload);
         if manifest.len() > cap {
             return Ok(Err(FitError::Manifest(manifest.len())));
         }
@@ -237,7 +395,8 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
         if raw.saturating_add(raw / 1000).saturating_add(64) <= file_space {
             return Ok(Ok(()));
         }
-        let compressed = deflated_len(manifest, MANIFEST)?.saturating_add(deflated_len(payload, PAYLOAD)?);
+        // The payload's stream is made already: only the manifest is compressed to measure it.
+        let compressed = deflated_len(manifest, MANIFEST)?.saturating_add(packed.deflated.len());
         if compressed > file_space {
             return Ok(Err(FitError::Compressed(compressed)));
         }
@@ -273,12 +432,12 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
         log::info!("the model cache cannot hold {} body(ies); keeping the states without them", encoded.failures.len());
     } else if total <= expanded_space.min(max_payload) {
         let every: Vec<usize> = (0..model.bodies.len()).collect();
-        if let Ok((manifest, data)) = encoded.cache(&model.records, &every, document) {
-            match check_fits(&manifest, &data)? {
-                Ok(()) => return Ok((manifest, data)),
+        if let Ok(packed) = encoded.cache(&model.records, &every, document) {
+            match check_fits(&packed)? {
+                Ok(()) => return Ok(packed),
                 Err(err) => {
                     why = Some(describe(&err));
-                    let raw = manifest.len().saturating_add(data.len());
+                    let raw = packed.manifest.len().saturating_add(packed.payload.len());
                     budget = room.min(next_budget(raw, &err));
                 }
             }
@@ -309,7 +468,7 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
             }
             break;
         }
-        let Ok((manifest, data)) = encoded.cache(&thin.records, &kept, document) else {
+        let Ok(packed) = encoded.cache(&thin.records, &kept, document) else {
             why = Some("it could not be encoded within the record and body limits".into());
             if smallest {
                 break;
@@ -317,7 +476,7 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
             budget = counted / 2;
             continue;
         };
-        match check_fits(&manifest, &data)? {
+        match check_fits(&packed)? {
             Ok(()) => {
                 let features = thin.records.get("features").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
                 if failing {
@@ -328,16 +487,17 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
                     let note = partial_note(&encoded.failures, left_out);
                     log::info!("the model cache is partial: {note}");
                     set_last_cache_partial(note);
-                    return Ok((manifest, data));
+                    return Ok(packed);
                 }
                 log::info!(
                     "the model cache ({} MB) does not fit the design file: saved the states of {} of {} features ({} MB), opening evaluates the others again",
                     total >> 20,
                     features.iter().filter(|f| f.get("state").is_some()).count(),
                     features.len(),
-                    manifest.len().saturating_add(data.len()) >> 20
+                    packed.manifest.len().saturating_add(packed.payload.len()) >> 20
                 );
-                return Ok((manifest, data));
+                LAST_CACHE_THINNED.with(|thinned| thinned.set(true));
+                return Ok(packed);
             }
             Err(err) => {
                 why = Some(describe(&err));
@@ -650,16 +810,24 @@ impl Encoded {
             }
             Ok(bytes)
         });
+        // Each encoding's digest, which tells the identical ones: worked out side by side, as the
+        // encodings were (hashed one after another, the bodies of a large design took a second).
+        let digests = solidcraft_kernel::map_on_threads(&encoded, 16, |made| match made {
+            Some(Ok(bytes)) => Some(Sha256::digest(bytes)),
+            _ => None,
+        });
+        let mut digests = digests.into_iter();
         let mut slices = Vec::new();
         let mut by_digest = std::collections::HashMap::new();
         let mut unique_slices = Vec::with_capacity(encoded.len());
         let mut failed_unique = vec![false; encoded.len()];
         let mut failures = Vec::new();
         for (u, res) in encoded.into_iter().enumerate() {
+            let known = digests.next().flatten().flatten();
             let detail = match res {
                 Some(Ok(bytes)) => {
                     let next = slices.len();
-                    let i = *by_digest.entry(Sha256::digest(&bytes)).or_insert(next);
+                    let i = *by_digest.entry(known.unwrap_or_else(|| Sha256::digest(&bytes))).or_insert(next);
                     if i == next {
                         slices.push(bytes);
                     }
@@ -743,7 +911,7 @@ impl Encoded {
     /// The cache of a model with these `records`, whose bodies are these of the model's (indices
     /// here): its manifest and payload. Refused when it holds too many bodies or its payload is
     /// too large.
-    fn cache(&self, records: &Value, bodies: &[usize], document: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    fn cache(&self, records: &Value, bodies: &[usize], document: &[u8]) -> Result<Packed> {
         if bodies.is_empty() || bodies.len() > MAX_RECORDS {
             return Err(invalid("cached body count"));
         }
@@ -787,6 +955,12 @@ impl Encoded {
             data.extend_from_slice(bytes);
         }
         let kernel = solidcraft_kernel::persistent_cache_kernel().ok_or_else(|| invalid("model cache disabled after an explicit kernel override"))?;
+        if crate::safe_write::cancelled() {
+            return Err(cancelled());
+        }
+        // The payload's digest and its Deflate stream, each of all the bodies: side by side.
+        let level = u32::try_from(part_level(PAYLOAD, data.len()).clamp(0, 9)).unwrap_or(1);
+        let (payload, deflated) = digest_and_deflate(&data, level)?;
         let manifest = serde_json::to_vec(&Manifest {
             app: env!("CARGO_PKG_VERSION"),
             bodies: table,
@@ -803,13 +977,14 @@ impl Encoded {
             format: FORMAT,
             kernel: &kernel,
             model: records,
-            payload: digest(&data),
+            payload,
+            pieces: deflated.pieces,
             producer: PRODUCER,
             shares,
             slices,
         })
         .map_err(invalid)?;
-        Ok((manifest, data))
+        Ok(Packed { manifest, payload: data, deflated: deflated.stream })
     }
 }
 
@@ -829,6 +1004,10 @@ struct Manifest<'a> {
     kernel: &'a str,
     model: &'a Value,
     payload: String,
+    /// The pieces the payload's Deflate stream was made in ([`deflate_pieces`]), each as its
+    /// length in the stream and the length it unpacks to: a reader that knows them unpacks them
+    /// side by side ([`inflate_pieces`]). A reader that does not reads the one stream they make.
+    pieces: Vec<[usize; 2]>,
     producer: &'a str,
     shares: Vec<usize>,
     slices: Vec<Value>,
@@ -947,7 +1126,18 @@ pub(super) fn read_manifest<R: Read + Seek>(reader: &mut PackageReader<R>, docum
 /// The model `manifest` ([`read_manifest`]) describes, its bodies decoded from `reader`'s
 /// payload.
 pub(super) fn decode_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, mut manifest: Value) -> Result<SavedModel> {
-    let data = reader.limited_part(PAYLOAD, super::max_model_bodies())?;
+    // A payload whose stream was made in pieces is unpacked a piece a thread; any other, and one
+    // whose pieces do not fit it, is read as one stream.
+    let limit = super::max_model_bodies();
+    let pieces: Option<Vec<[usize; 2]>> = manifest.get("pieces").and_then(|pieces| serde_json::from_value(pieces.clone()).ok());
+    let in_pieces = pieces.and_then(|pieces| {
+        let (stream, len) = reader.deflated_part(PAYLOAD, limit)?;
+        inflate_pieces(&stream, len, &pieces)
+    });
+    let data = match in_pieces {
+        Some(data) => data,
+        None => reader.limited_part(PAYLOAD, limit)?,
+    };
     if manifest.get("payload").and_then(Value::as_str) != Some(digest(&data).as_str()) {
         return Err(invalid("model cache payload key"));
     }
@@ -1060,3 +1250,51 @@ pub(super) fn geometry_preview(document: &[u8], model: &SavedModel) -> Result<De
 }
 
 pub(super) const ENTRIES: [&str; 2] = [MANIFEST, PAYLOAD];
+
+#[cfg(test)]
+mod pieces_tests {
+    use super::*;
+
+    /// A part compressed in pieces is one Deflate stream: any inflater reads it from end to end,
+    /// and a reader that knows the pieces unpacks them side by side to the same bytes. Pieces
+    /// that are not the stream's are refused, so the part is then read as one stream.
+    #[test]
+    fn a_stream_made_in_pieces_reads_as_one_stream_and_piece_by_piece() {
+        // Three pieces, the last one short, of bytes that compress and bytes that do not.
+        let mut bytes = Vec::new();
+        let mut x = 0x9E37_79B9_7F4A_7C15_u64;
+        for i in 0..(2 * PIECE + PIECE / 3) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            bytes.push(if i % 4096 < 2048 { (i % 251) as u8 } else { (x >> 24) as u8 });
+        }
+        for level in [1, 6, 9] {
+            let made = deflate_pieces(&bytes, level).unwrap();
+            assert_eq!(made.pieces.iter().map(|p| p[1]).collect::<Vec<_>>(), [PIECE, PIECE, PIECE / 3], "level {level}");
+            assert_eq!(made.pieces.iter().map(|p| p[0]).sum::<usize>(), made.stream.len());
+            let mut whole = Vec::new();
+            flate2::read::DeflateDecoder::new(made.stream.as_slice()).read_to_end(&mut whole).unwrap();
+            assert!(whole == bytes, "level {level}: the pieces joined are one stream");
+            assert!(inflate_pieces(&made.stream, bytes.len(), &made.pieces).is_some_and(|out| out == bytes), "level {level}: piece by piece");
+            // The same stream as one piece made it is another one, of about the same length.
+            let one = deflate_piece(&bytes, level, true).unwrap();
+            assert!(made.stream.len() < one.len() + one.len() / 100 + 64, "level {level}: {} against {}", made.stream.len(), one.len());
+
+            // Lengths that do not add up, and a boundary moved by one byte.
+            assert!(inflate_pieces(&made.stream, bytes.len() + 1, &made.pieces).is_none());
+            assert!(inflate_pieces(&made.stream[1..], bytes.len(), &made.pieces).is_none());
+            let mut moved = made.pieces.clone();
+            moved[0][1] -= 1;
+            moved[1][1] += 1;
+            assert!(inflate_pieces(&made.stream, bytes.len(), &moved).is_none());
+            assert!(inflate_pieces(&made.stream, bytes.len(), &[]).is_none());
+        }
+        // Nothing at all is a stream too.
+        let none = deflate_pieces(&[], 6).unwrap();
+        let mut whole = Vec::new();
+        flate2::read::DeflateDecoder::new(none.stream.as_slice()).read_to_end(&mut whole).unwrap();
+        assert!(whole.is_empty() && none.pieces == [[none.stream.len(), 0]]);
+        assert_eq!(inflate_pieces(&none.stream, 0, &none.pieces), Some(Vec::new()));
+    }
+}

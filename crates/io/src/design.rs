@@ -16,7 +16,7 @@ mod text;
 mod thumbnail;
 pub use drawing::{FileKind, file_kind, read_drawing, read_drawing_file, write_drawing_container};
 pub use import_cache::ImportCache;
-pub use native_cache::{CacheStanding, read_design_geometry, take_last_cache_partial, take_last_cache_refusal};
+pub use native_cache::{CacheStanding, read_design_geometry, take_last_cache_partial, take_last_cache_refusal, take_last_cache_thinned};
 pub use provenance::{
     OpenPgpSignature, OpenPgpSigner, ProvenanceChain, ProvenanceRecord, ProvenanceReport, ProvenanceSave, ProvenanceSigner, ProvenanceStatus,
     ProvenanceSummary, SignatureSource, Signer,
@@ -653,21 +653,23 @@ fn write_container(
     }
     native_cache::take_last_cache_refusal();
     native_cache::take_last_cache_partial();
+    native_cache::take_last_cache_thinned();
     let cache = match geometry {
-        Some(g) => match native_cache::encode_model_with_budget(g, &metadata, writer.file_space(2, budget), writer.expanded_space(2)) {
+        Some(g) => match native_cache::encode_model_packed(g, &metadata, writer.file_space(2, budget), writer.expanded_space(2)) {
             Ok(cache) => Some(cache),
             Err(_) if crate::safe_write::cancelled() => return Err(cancelled()),
             Err(_) => None,
         },
         None => None,
     };
-    if let Some((manifest, data)) = cache {
+    if let Some(packed) = cache {
         native_cache::take_last_cache_refusal();
         let [manifest_entry, payload_entry] = native_cache::ENTRIES;
         // Deflated whatever the policy: the encoded bodies shrink about fourfold to tenfold, faster
-        // than the extra bytes would be written and read.
-        writer.part(manifest_entry, &manifest, true)?;
-        writer.part(payload_entry, &data, true)?;
+        // than the extra bytes would be written and read. The bodies' stream is made already, on
+        // several threads, and is stored as it is ([`native_cache::Packed`]).
+        writer.part(manifest_entry, &packed.manifest, true)?;
+        writer.part_deflated(payload_entry, &packed.payload, &packed.deflated)?;
     }
     if let Some((manifest, data)) = preview.and_then(|p| encode_preview(p, &metadata).ok())
         && writer.room(2, manifest.len().saturating_add(data.len()), budget)
@@ -1263,14 +1265,18 @@ impl<R: Read + Seek> DesignContainerReader<R> {
     }
 
     /// [`Self::cache_before_document`], a stale cache's bodies left unread: `Err` with its
-    /// manifest, read and checked as that reads it ([`UnreadStale`]).
-    fn cache_or_stale_manifest(&mut self) -> Option<std::result::Result<(solidcraft_doc::SavedModel, CacheStanding), Value>> {
+    /// manifest, read and checked as that reads it ([`UnreadStale`]), and how it stands. With
+    /// `partial_too`, so are the bodies of this build's own cache when it leaves states out
+    /// ([`saved_model_leaves_states_out`]): an open that takes the whole model kept for the
+    /// design uses it for nothing.
+    fn cache_or_unread_manifest(&mut self, partial_too: bool) -> Option<std::result::Result<(solidcraft_doc::SavedModel, CacheStanding), Unread>> {
         if !self.has_model_cache() {
             return None;
         }
         let document = self.reader.document(max_design()).ok()?;
         match native_cache::read_manifest(&mut self.reader, &document).ok()? {
-            (manifest, CacheStanding::Stale) => Some(Err(manifest)),
+            (manifest, CacheStanding::Stale) => Some(Err((manifest, CacheStanding::Stale))),
+            (manifest, standing) if partial_too && manifest.get("model").is_some_and(records_leave_states_out) => Some(Err((manifest, standing))),
             (manifest, standing) => native_cache::decode_geometry(&mut self.reader, manifest).ok().map(|model| Ok((model, standing))),
         }
     }
@@ -1278,7 +1284,7 @@ impl<R: Read + Seek> DesignContainerReader<R> {
     /// [`Self::geometry`] when [`Self::read_document`] follows: it validates the document.
     fn geometry_before_document(&mut self) -> Option<solidcraft_doc::SavedModel> {
         // This caller never displays stale bodies, so stop at their manifest.
-        self.cache_or_stale_manifest()?.ok().map(|(model, _)| model)
+        self.cache_or_unread_manifest(false)?.ok().map(|(model, _)| model)
     }
 
     /// [`Self::geometry_before_document`], a stale cache too, saying which it read.
@@ -1647,15 +1653,27 @@ pub struct DesignFile {
     /// names the model a build keeps for it ([`ImportCache::design_key`]). `None` otherwise, and
     /// for a container whose parts cannot be read again.
     pub content: Option<String>,
+    /// The file keeps this build's own model, but one that leaves states out
+    /// ([`saved_model_leaves_states_out`]), and [`read_design_file_to_open`] gave it unread
+    /// ([`UnreadStale`]) rather than in [`Self::model`]: an open that takes the whole model kept
+    /// for the design never reads it, and any other reads it as its model.
+    pub partial_unread: bool,
 }
+
+/// A model cache's manifest whose bodies were left unread, and how the cache stands.
+type Unread = (Value, CacheStanding);
 
 /// Whether the model a file keeps leaves features for every open to evaluate: a file without room
 /// for every state keeps fewer (`SavedModel::thinned`), and a feature without its state is
 /// evaluated again when the design opens. A failure saved without its state is evaluated again
 /// whatever keeps the model, so it does not count.
 pub fn saved_model_leaves_states_out(model: &solidcraft_doc::SavedModel) -> bool {
-    model
-        .records
+    records_leave_states_out(&model.records)
+}
+
+/// [`saved_model_leaves_states_out`] of a saved model's records, as its manifest keeps them.
+fn records_leave_states_out(records: &Value) -> bool {
+    records
         .get("features")
         .and_then(Value::as_array)
         .is_some_and(|features| features.iter().any(|f| f.get("state").is_none() && f.get("errored").and_then(Value::as_bool) != Some(true)))
@@ -1667,6 +1685,21 @@ pub fn saved_model_leaves_states_out(model: &solidcraft_doc::SavedModel) -> bool
 /// did. That is never written out: an imported STEP is hashed as the file holds it.
 fn content_digest(read: &str, doc: &Document) -> String {
     digest(json!([read, doc.format, doc.format_pending]).to_string().as_bytes())
+}
+
+/// What names the model kept for the design a save wrote as the container `written`
+/// ([`DesignFile::content`]), as the open of that file computes it: a save that kept fewer states
+/// in the file than the model has keeps the whole model under that name, and the next open takes
+/// it. `None` for a signed file, whose model no cache replaces, and for bytes that do not read as
+/// a design.
+pub fn written_design_content(written: &[u8]) -> Option<String> {
+    let mut reader = DesignContainerReader::new(Cursor::new(written)).ok()?;
+    if reader.has_provenance() {
+        return None;
+    }
+    let read = reader.content_digest().ok()?;
+    let doc = reader.read_document().ok()?;
+    Some(content_digest(&read, &doc))
 }
 
 /// A container file's bytes, for a save to copy blobs whose content has not changed since the
@@ -1724,14 +1757,17 @@ pub fn read_design_link_paths(path: &str) -> Result<Vec<String>> {
 /// The model cache another build wrote for a design ([`DesignFile::stale`]), as
 /// [`read_design_file_to_open`] gives it: its manifest read and checked, its bodies not yet. An
 /// open that took the model it keeps for the design uses it for nothing, so it reads it only
-/// where it uses it (#29815), from the same open file.
+/// where it uses it (#29815), from the same open file. This build's own cache that leaves states
+/// out comes so too ([`DesignFile::partial_unread`]): the whole model kept for the design comes
+/// before it, and unpacking its bodies was a large part of such an open.
 pub struct UnreadStale {
     source: FileSource,
     manifest: Value,
 }
 
 impl UnreadStale {
-    /// The model, as [`DesignFile::stale`] holds it when read at once: `None` when it cannot be read.
+    /// The model, as [`DesignFile::stale`] (or, of this build's own cache, [`DesignFile::model`])
+    /// holds it when read at once: `None` when it cannot be read.
     pub fn read(self) -> Option<solidcraft_doc::SavedModel> {
         let mut reader = PackageReader::new(self.source).ok()?;
         native_cache::decode_geometry(&mut reader, self.manifest).ok()
@@ -1806,6 +1842,7 @@ fn read_design_file_for(
             stale: None,
             shown: None,
             content,
+            partial_unread: false,
         });
     }
     let spare = unread.as_ref().and_then(|_| spare_handle(&source));
@@ -1813,17 +1850,22 @@ fn read_design_file_for(
     let signed = reader.has_provenance();
     let cache = match spare.filter(|_| !signed) {
         // An unsigned file's stale cache, for an open that reads it only where it uses it.
-        Some(spare) => reader.cache_or_stale_manifest().map(|read| read.map_err(|manifest| UnreadStale { source: spare, manifest })),
+        Some(spare) => {
+            reader.cache_or_unread_manifest(true).map(|read| read.map_err(|(manifest, standing)| (UnreadStale { source: spare, manifest }, standing)))
+        }
         None if signed && !show_signed => None,
         None => reader.cache_before_document().map(Ok),
     };
+    let mut partial_unread = false;
     let (model, stale, shown) = match cache {
         Some(Ok((model, _))) if signed => (None, None, Some(model)),
         Some(Ok((model, CacheStanding::Current))) => (Some(model), None, None),
         Some(Ok((model, CacheStanding::Stale))) => (None, Some(model), None),
-        Some(Err(stale)) => {
+        Some(Err((left, standing))) => {
+            // This build's own cache, left unread because it leaves states out.
+            partial_unread = standing == CacheStanding::Current;
             if let Some(unread) = unread {
-                *unread = Some(stale);
+                *unread = Some(left);
             }
             (None, None, None)
         }
@@ -1831,6 +1873,7 @@ fn read_design_file_for(
     };
     if let Some(notify) = notify
         && model.is_none()
+        && !partial_unread
         && let Ok(preview) = read_preview(&mut reader.reader)
     {
         notify(preview);
@@ -1839,7 +1882,7 @@ fn read_design_file_for(
     let report = if verify { reader.provenance() } else { None };
     // Only when an open looks for a model kept for the design ([`DesignFile::content`]): the
     // file keeps none this build takes, or one that leaves features for every open to evaluate.
-    let partial = model.as_ref().is_some_and(saved_model_leaves_states_out);
+    let partial = partial_unread || model.as_ref().is_some_and(saved_model_leaves_states_out);
     let read = if (model.is_none() || partial) && !signed { reader.content_digest().ok() } else { None };
     let doc = reader.read_document()?;
     let content = read.map(|read| content_digest(&read, &doc));
@@ -1847,7 +1890,7 @@ fn read_design_file_for(
     // reader seeks between entries, so the bytes it visits need not cover the whole file.
     #[cfg(not(target_arch = "wasm32"))]
     let disk = disk.map(|stamp| stamp.with_file_digest(&mut source));
-    Ok(DesignFile { doc, disk, model, signed, chain, report, stale, shown, content })
+    Ok(DesignFile { doc, disk, model, signed, chain, report, stale, shown, content, partial_unread })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -4072,7 +4115,9 @@ mod tests {
         let tree: Value = serde_json::from_slice(manifest).unwrap();
         assert_eq!(serde_json::to_vec(&tree).unwrap(), *manifest);
         assert_eq!(tree["model"], model.records);
-        assert_eq!(tree.as_object().unwrap().len(), 12, "{:?}", tree.as_object().unwrap().keys().collect::<Vec<_>>());
+        // Thirteen keys: `pieces`, the pieces the bodies' stream was made in, is the newest.
+        assert_eq!(tree.as_object().unwrap().len(), 13, "{:?}", tree.as_object().unwrap().keys().collect::<Vec<_>>());
+        assert_eq!(tree["pieces"].as_array().map(Vec::len), Some(1), "a small payload is one piece");
     }
 
     /// An import kept as B-rep records (a FreeCAD or Rhino file read through cadmpeg) is saved in
@@ -5228,6 +5273,65 @@ mod tests {
         let (model, current) = cache.read_design(&key).expect("the kept model reads back");
         assert!(current);
         assert_eq!(solidcraft_doc::Model::adopt(&doc, &model).unwrap().last_recomputed, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The model cache kept for a design goes in a file beside the design when the cache is asked
+    /// for it there ([`ImportCache::beside`]), and is read back from it. Where that file cannot
+    /// be written (a file of that name this did not write, a folder that is not there), the
+    /// cache's own folder keeps the model, and a file this did not write stays as it was.
+    #[test]
+    fn a_kept_design_model_cache_goes_beside_the_design_or_in_the_folder() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-kept-design-beside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("designs")).unwrap();
+        let store = ImportCache::new(dir.join("store"));
+        let doc = sketched_box(2, 8);
+        let mut model = solidcraft_doc::Model::new();
+        model.evaluate(&doc);
+        let saved = model.saved(&doc).unwrap();
+        let stored = |key: &str| dir.join("store").join(format!("{key}.sc"));
+
+        // Beside the design, and nowhere else.
+        let design = dir.join("designs").join("box.sc");
+        let key = ImportCache::design_key(&doc.to_json(), &design.to_string_lossy());
+        let beside = store.beside(&design);
+        beside.write(&key, &doc, &saved, &json!({})).unwrap();
+        let file = dir.join("designs").join("box.sc.cache");
+        assert!(file.is_file(), "the model is kept beside the design");
+        assert!(!stored(&key).exists(), "and not in the folder too");
+        let (read, current) = beside.read_design(&key).expect("the model beside the design reads back");
+        assert!(current);
+        assert_eq!(solidcraft_doc::Model::adopt(&doc, &read).unwrap().last_recomputed, 0);
+        assert!(store.read_design(&key).is_none(), "a cache not asked for it beside the design does not read it there");
+        // The file of another design (the design changed, or another file was renamed to this
+        // one) is no model of this one, and is replaced by the next model kept.
+        let other = ImportCache::design_key("another design", &design.to_string_lossy());
+        assert!(beside.read_design(&other).is_none());
+        beside.write(&other, &doc, &saved, &json!({})).unwrap();
+        assert!(beside.read_design(&other).is_some());
+        assert!(beside.read_design(&key).is_none());
+        assert!(!stored(&other).exists());
+
+        // A file of that name this did not write is never replaced: the folder keeps the model.
+        let design = dir.join("designs").join("notes.sc");
+        let mine = dir.join("designs").join("notes.sc.cache");
+        std::fs::write(&mine, b"not a model").unwrap();
+        let key = ImportCache::design_key(&doc.to_json(), &design.to_string_lossy());
+        let beside = store.beside(&design);
+        beside.write(&key, &doc, &saved, &json!({})).unwrap();
+        assert_eq!(std::fs::read(&mine).unwrap(), b"not a model");
+        assert!(stored(&key).is_file());
+        assert!(beside.read_design(&key).is_some(), "the folder is read when the file beside the design holds no model");
+
+        // Nor can a folder that is not there be written.
+        let design = dir.join("missing").join("box.sc");
+        let key = ImportCache::design_key(&doc.to_json(), &design.to_string_lossy());
+        let beside = store.beside(&design);
+        beside.write(&key, &doc, &saved, &json!({})).unwrap();
+        assert!(!dir.join("missing").exists());
+        assert!(stored(&key).is_file());
+        assert!(beside.read_design(&key).is_some());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

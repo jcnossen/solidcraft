@@ -1,0 +1,34 @@
+{
+  "en": {
+    "prefs.model_cache_beside_design": "Keep a large design's model in a file beside it",
+    "prefs.model_cache_beside_design_help": "A design too large to keep its whole model in its own file rebuilds features every time it opens. SolidCraft keeps the whole model in a .cache file beside the design, so later opens are fast. You can delete that file at any time. Off: the model is kept in SolidCraft's data folder on this computer. It is also kept there when the design's folder cannot be written."
+  },
+  "ar": {
+    "prefs.model_cache_beside_design": "حفظ نموذج التصميم الكبير في ملف بجانبه",
+    "prefs.model_cache_beside_design_help": "التصميم الأكبر من أن يحفظ نموذجه الكامل في ملفه يعيد بناء الميزات في كل مرة يُفتح فيها. يحفظ SolidCraft النموذج الكامل في ملف ‎.cache بجانب التصميم، فتصبح مرات الفتح التالية سريعة. يمكنك حذف هذا الملف في أي وقت. عند الإيقاف: يُحفظ النموذج في مجلد بيانات SolidCraft على هذا الحاسوب. ويُحفظ هناك أيضًا عندما يتعذر الكتابة في مجلد التصميم."
+  },
+  "de": {
+    "prefs.model_cache_beside_design": "Modell eines großen Designs in einer Datei daneben behalten",
+    "prefs.model_cache_beside_design_help": "Ein Design, das zu groß ist, um sein ganzes Modell in der eigenen Datei zu behalten, baut bei jedem Öffnen Merkmale neu auf. SolidCraft behält das ganze Modell in einer .cache-Datei neben dem Design, sodass es danach schnell öffnet. Diese Datei kann jederzeit gelöscht werden. Aus: Das Modell bleibt im Datenordner von SolidCraft auf diesem Computer. Dort bleibt es auch, wenn in den Ordner des Designs nicht geschrieben werden kann."
+  },
+  "he": {
+    "prefs.model_cache_beside_design": "לשמור את המודל של תכנון גדול בקובץ לצדו",
+    "prefs.model_cache_beside_design_help": "תכנון גדול מכדי לשמור את המודל המלא שלו בקובץ שלו בונה מחדש פיצ'רים בכל פתיחה. SolidCraft שומר את המודל המלא בקובץ ‎.cache לצד התכנון, כך שהפתיחות הבאות מהירות. אפשר למחוק את הקובץ הזה בכל עת. כבוי: המודל נשמר בתיקיית הנתונים של SolidCraft במחשב הזה. הוא נשמר שם גם כשאי אפשר לכתוב לתיקיית התכנון."
+  },
+  "ja": {
+    "prefs.model_cache_beside_design": "大きなデザインのモデルをデザインの隣のファイルに保持する",
+    "prefs.model_cache_beside_design_help": "モデル全体を自身のファイルに保持できないほど大きなデザインは、開くたびにフィーチャーを再構築します。SolidCraft はモデル全体をデザインの隣の .cache ファイルに保持するため、次回以降はすばやく開きます。このファイルはいつでも削除できます。オフ: モデルはこのコンピューターの SolidCraft のデータフォルダーに保持されます。デザインのフォルダーに書き込めない場合も、そこに保持されます。"
+  },
+  "ko": {
+    "prefs.model_cache_beside_design": "큰 디자인의 모델을 디자인 옆의 파일에 보관",
+    "prefs.model_cache_beside_design_help": "전체 모델을 자체 파일에 보관하기에 너무 큰 디자인은 열 때마다 피처를 다시 만듭니다. SolidCraft는 전체 모델을 디자인 옆의 .cache 파일에 보관하므로 다음부터는 빠르게 열립니다. 이 파일은 언제든지 삭제할 수 있습니다. 끄면: 모델은 이 컴퓨터의 SolidCraft 데이터 폴더에 보관됩니다. 디자인의 폴더에 쓸 수 없을 때에도 그곳에 보관됩니다."
+  },
+  "vi": {
+    "prefs.model_cache_beside_design": "Giữ mô hình của thiết kế lớn trong một tệp bên cạnh nó",
+    "prefs.model_cache_beside_design_help": "Một thiết kế quá lớn để giữ toàn bộ mô hình trong tệp của chính nó sẽ dựng lại các tính năng mỗi lần mở. SolidCraft giữ toàn bộ mô hình trong một tệp .cache bên cạnh thiết kế, nên những lần mở sau sẽ nhanh. Bạn có thể xóa tệp đó bất cứ lúc nào. Tắt: mô hình được giữ trong thư mục dữ liệu của SolidCraft trên máy tính này. Mô hình cũng được giữ ở đó khi không thể ghi vào thư mục của thiết kế."
+  },
+  "zh": {
+    "prefs.model_cache_beside_design": "将大型设计的模型保存在其旁边的文件中",
+    "prefs.model_cache_beside_design_help": "如果设计太大，无法在自身文件中保存完整模型，则每次打开时都会重建特征。SolidCraft 将完整模型保存在设计旁边的 .cache 文件中，因此之后打开会很快。您可以随时删除该文件。关闭时：模型保存在此计算机上 SolidCraft 的数据文件夹中。无法写入设计所在的文件夹时，模型也保存在那里。"
+  }
+}

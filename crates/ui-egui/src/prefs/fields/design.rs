@@ -106,6 +106,10 @@ macro_rules! design_preferences {
             mass_decimals: u8 = 2, PAGE_DESIGN, accept(0..=solidcraft_engine::doc::display_units::MAX_DECIMALS);
             /// The unit masses are shown in: one of `mass_units` (`g`, `kg` or `lb`, #4866).
             mass_unit: String = "kg".into(), PAGE_DESIGN;
+            /// Keep the model made of a design whose file has no room for it in a file beside the
+            /// design (`<design file>.cache`), so every later open takes it instead of rebuilding
+            /// the design. Off: SolidCraft's data folder on this computer keeps it.
+            model_cache_beside_design: bool = true, PAGE_DESIGN => check_id_help("prefs.model_cache_beside_design", "prefs.model_cache_beside_design_help");
             /// A saved design's tab and its Browser top row are named after its file, so a Save As or a
             /// renamed file shows (#7267). Off: both show the name stored in the design, as before.
             names_from_file: bool = true, PAGE_DESIGN => check_id("settings.names_from_file");

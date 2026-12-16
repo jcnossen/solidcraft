@@ -192,3 +192,41 @@ fn a_container_over_the_expanded_limit_reports_the_whole_total() {
     let limits = Limits { max_expanded: || 8, ..LIMITS };
     assert_eq!(Reader::new(Cursor::new(bytes), limits).err(), Some(FormatError::TooLarge { size: 11, limit: 8 }));
 }
+
+/// A part added from the Deflate stream its caller made of it is stored as that stream, and reads
+/// back as the part with any reader, beside the parts this writer compressed. Its stream comes
+/// back as it was given, with the length it unpacks to. The budgets are kept as for any part.
+#[test]
+fn a_part_added_from_its_deflate_stream_reads_back_as_the_part() {
+    // A raw Deflate stream of one stored block: no compressor is needed to make one.
+    let bytes = b"the bodies of a saved model, compressed by their caller".repeat(8);
+    let len = u16::try_from(bytes.len()).unwrap();
+    let mut stream = vec![1u8];
+    stream.extend_from_slice(&len.to_le_bytes());
+    stream.extend_from_slice(&(!len).to_le_bytes());
+    stream.extend_from_slice(&bytes);
+
+    let mut writer = Writer::new(LIMITS);
+    writer.part("document.json", br#"{"a":1}"#, true).unwrap();
+    writer.part_deflated("cache/bodies.bin", &bytes, &stream).unwrap();
+    writer.part("after.txt", b"written after it", true).unwrap();
+    // A name written already is written once, as for any part.
+    writer.part_deflated("cache/bodies.bin", b"other", &stream).unwrap();
+    let container = writer.finish().unwrap();
+
+    let mut reader = Reader::new(Cursor::new(container), LIMITS).unwrap();
+    assert_eq!(reader.part_names().len(), 3);
+    assert_eq!(reader.limited_part("cache/bodies.bin", 1024).unwrap(), bytes);
+    assert_eq!(reader.limited_part("after.txt", 1024).unwrap(), b"written after it");
+    assert_eq!(&*reader.document(64).unwrap(), br#"{"a":1}"#);
+    assert_eq!(reader.deflated_part("cache/bodies.bin", 1024), Some((stream.clone(), bytes.len())));
+    assert_eq!(reader.deflated_part("cache/bodies.bin", bytes.len() - 1), None, "over the limit");
+    assert_eq!(reader.deflated_part("missing.bin", 1024), None);
+
+    // Over the part limit, and over the room left: refused, and nothing is reserved.
+    let mut writer = Writer::new(Limits { max_expanded: || 16, ..LIMITS });
+    assert!(writer.part_deflated("cache/bodies.bin", &bytes, &stream).is_err());
+    writer.part("cache/bodies.bin", b"fits", false).unwrap();
+    let mut writer = Writer::new(LIMITS);
+    assert!(writer.part_deflated("cache/bodies.bin", &vec![0u8; 1025], &stream).is_err());
+}

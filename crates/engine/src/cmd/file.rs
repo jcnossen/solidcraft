@@ -461,6 +461,32 @@ pub fn use_import_cache_dir(dir: std::path::PathBuf) {
     let _ = IMPORT_CACHE_DIR.set(dir);
 }
 
+/// Whether the models kept for designs opened here go beside each design ([`kept_models`]).
+static MODELS_BESIDE_DESIGNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Keep the whole model of a design whose file has no room for it ([`leaves_states_out`]) in a
+/// file beside the design (`<design file>.cache`) instead of the per-user data folder
+/// ([`OpenedEvaluation`]). Off until asked for: a script's or the CLI's open leaves no file
+/// beside a design. The window asks for it as its preference says. Where the design's folder
+/// cannot be written, the data folder keeps the model as before. Only such a design's model goes
+/// there: the model kept for a design whose file keeps none this build takes (another version
+/// saved it) stays in the data folder, so opening designs does not leave a file beside each. A
+/// process told where to keep its imports ([`use_import_cache_dir`]) keeps the models there
+/// whatever this says.
+pub fn keep_models_beside_designs(beside: bool) {
+    MODELS_BESIDE_DESIGNS.store(beside, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Where the model kept for the design file `design` is read and written ([`OpenedEvaluation`]):
+/// the folder for them in the local import cache, and first the file beside the design when its
+/// file has no room for its whole model (`partial`) and [`keep_models_beside_designs`] asked for
+/// it. `None` when no cache is kept.
+fn kept_models(design: &std::path::Path, partial: bool) -> Option<solidcraft_io::ImportCache> {
+    let cache = import_cache().filter(|_| solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none())?.within(OPENED_DESIGNS);
+    let beside = partial && MODELS_BESIDE_DESIGNS.load(std::sync::atomic::Ordering::Relaxed) && IMPORT_CACHE_DIR.get().is_none();
+    Some(if beside { cache.beside(design) } else { cache })
+}
+
 pub(super) fn import_cache() -> Option<solidcraft_io::ImportCache> {
     if cfg!(target_arch = "wasm32") {
         return None;
@@ -2613,13 +2639,22 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // none it can take ([`OpenedEvaluation`]), or keeps one that leaves features for every open
     // to evaluate ([`leaves_states_out`]): the whole model is then kept here, by this open or one
     // before it. Never an earlier build's then: the file's own is this build's.
-    let partial = file.model.as_ref().is_some_and(leaves_states_out);
+    let partial = file.partial_unread || file.model.as_ref().is_some_and(leaves_states_out);
     let kept = OpenedEvaluation::find(
         path,
         file.content.as_deref(),
         (file.model.is_some() && !partial) || file.signed || !reuse_kept(p)?,
         windowed && !partial,
+        partial,
     );
+    // The file's own partial model comes unread: it is read here unless the whole model kept
+    // for the design is taken in its place, which then saves unpacking it for nothing.
+    if file.partial_unread {
+        let left = unread.take();
+        if !kept.as_ref().is_some_and(|k| k.model.is_some()) {
+            file.model = left.and_then(solidcraft_io::UnreadStale::read);
+        }
+    }
     let checked = OpenChecks {
         report: if verify { file.report } else { None },
         chain: file.chain,
@@ -2762,13 +2797,15 @@ impl OpenedEvaluation {
     /// again for it, an imported file with it (#29795). `None` when the file keeps a model this
     /// build takes (`has_model`, or a signed file, whose signature covers no cache), or no local
     /// cache is kept. One an earlier build kept is taken only in a window (`windowed`) and as
-    /// [`stale_model_taken`] says: a script's open evaluates with this build.
-    pub(super) fn find(path: &str, content: Option<&str>, has_model: bool, windowed: bool) -> Option<Self> {
+    /// [`stale_model_taken`] says: a script's open evaluates with this build. `partial`: the
+    /// file keeps this build's model without every state, whose whole model may be kept beside
+    /// the design ([`keep_models_beside_designs`]).
+    pub(super) fn find(path: &str, content: Option<&str>, has_model: bool, windowed: bool, partial: bool) -> Option<Self> {
         if has_model {
             return None;
         }
-        let cache = import_cache().filter(|_| solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none())?.within(OPENED_DESIGNS);
         let file = super::design_link::absolute(std::path::Path::new(path));
+        let cache = kept_models(&file, partial)?;
         let key = solidcraft_io::ImportCache::design_key(content?, &file.to_string_lossy());
         let (model, current) = match cache.read_design(&key) {
             Some((model, true)) => (Some(model), true),
@@ -3667,6 +3704,9 @@ fn write_bytes(
     // cancelled prompt, a script that may not sign), the design is saved unsigned and the save
     // says why. Only a failure of the save itself stops it.
     let mut signed_bytes = None;
+    // The whole model of a design whose file keeps fewer states than it has, to keep for the
+    // next open ([`keep_whole_model`]).
+    let mut whole = None;
     if sign {
         let why = if !s.signing_allowed {
             Some("signing is only available from the app's Save, with the key chosen in Preferences; a script or agent cannot sign".to_owned())
@@ -3704,7 +3744,11 @@ fn write_bytes(
         }
     } else {
         match format {
-            "container" => s.container_bytes(Some(path), compression, preview, cache, None, true)?,
+            "container" => {
+                let (bytes, kept) = s.container_bytes_and_whole_model(Some(path), compression, preview, cache, None, true)?;
+                whole = kept;
+                bytes
+            }
             "json" => solidcraft_io::write_design(&s.design_saved(Some(path))).map_err(|e| EngineError::Other(format!("{path}: {e}")))?,
             _ => return Err(bad("file.save", "format must be container or json")),
         }
@@ -3741,6 +3785,9 @@ fn write_bytes(
         })?
     };
     super::component_link::forget_file_digests(measure_written(to_write).as_deref());
+    if let Some(whole) = whole.filter(|_| !host_save) {
+        keep_whole_model(path, bytes.clone(), whole);
+    }
     s.path = Some(path.to_string());
     s.disk = disk;
     s.read_only = false;
@@ -4379,6 +4426,21 @@ impl Session {
         provenance: Option<&solidcraft_io::ProvenanceSave<'_>>,
         saving: bool,
     ) -> solidcraft_io::Result<Vec<u8>> {
+        self.container_bytes_and_whole_model(path, compression, preview, cache, provenance, saving).map(|(bytes, _)| bytes)
+    }
+
+    /// [`Self::container_bytes`], and with them the design and its whole model when the file had
+    /// no room for every state of it and keeps fewer (a checked model only, which a build takes
+    /// as the design's): a save keeps that model for the next open ([`keep_whole_model`]).
+    fn container_bytes_and_whole_model(
+        &self,
+        path: Option<&str>,
+        compression: solidcraft_io::DesignCompression,
+        preview: bool,
+        cache: bool,
+        provenance: Option<&solidcraft_io::ProvenanceSave<'_>>,
+        saving: bool,
+    ) -> solidcraft_io::Result<(Vec<u8>, Option<WholeModel>)> {
         if self.forms_prototype.is_some() {
             return Err(solidcraft_io::IoError::Invalid("finish or cancel the active Form before saving the design".into()));
         }
@@ -4389,7 +4451,7 @@ impl Session {
         let geometry = cache.then(|| saved_geometry(self, &design)).flatten();
         let preview = preview.then(|| saved_preview(self)).flatten();
         let thumbnail = cache.then(|| crate::thumbnail::png(self)).flatten();
-        match provenance {
+        let bytes = match provenance {
             Some(save) => solidcraft_io::write_design_container_with_provenance(
                 &design,
                 compression,
@@ -4419,7 +4481,11 @@ impl Session {
                     thumbnail.as_deref(),
                 ),
             },
-        }
+        }?;
+        // Also taken when nothing is kept, so the note never outlives its write.
+        let thinned = solidcraft_io::take_last_cache_thinned();
+        let whole = geometry.filter(|model| thinned && provenance.is_none() && !model.is_unchecked()).map(|model| (design.into_owned(), model));
+        Ok((bytes, whole))
     }
 
     /// The container the design was opened from, read for a save to copy its unchanged blobs:
@@ -4440,6 +4506,22 @@ impl Session {
         }
         solidcraft_io::read_container_bytes(path)
     }
+}
+
+/// A design as a save wrote it, and its whole model ([`Session::container_bytes_and_whole_model`]).
+type WholeModel = (Document, solidcraft_doc::SavedModel);
+
+/// Keep the whole model of the design a save wrote to `path` as the container `written`, whose
+/// file had no room for every state of it ([`leaves_states_out`]): where an open looks for it
+/// ([`OpenedEvaluation`]), under the name the open of that file gives it, on a thread of its own
+/// so the save does not wait. Before, only an open kept the whole model, so each save of such a
+/// design left its next open to evaluate again every feature the file keeps no state for.
+fn keep_whole_model(path: &str, written: Vec<u8>, (design, model): WholeModel) {
+    let file = super::design_link::absolute(std::path::Path::new(path));
+    let Some(cache) = kept_models(&file, true) else { return };
+    let name = file.to_string_lossy().into_owned();
+    let key = move || solidcraft_io::written_design_content(&written).map(|content| solidcraft_io::ImportCache::design_key(&content, &name));
+    cache.write_design_after(key, design, model, |_| true);
 }
 
 /// Whether `nodes` mentions any body slot in the file's product tree.

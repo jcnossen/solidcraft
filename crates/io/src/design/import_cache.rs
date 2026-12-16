@@ -88,11 +88,31 @@ fn warm_model_measures(bodies: &[solidcraft_kernel::Body]) {
 pub struct ImportCache {
     directory: PathBuf,
     pub(super) budget: u64,
+    /// The file beside a design that keeps its model before this cache's folder does
+    /// ([`Self::beside`]).
+    beside: Option<PathBuf>,
 }
 
 impl ImportCache {
     pub fn new(directory: PathBuf) -> Self {
-        Self { directory, budget: IMPORT_CACHE_BYTES }
+        Self { directory, budget: IMPORT_CACHE_BYTES, beside: None }
+    }
+
+    /// This cache for the model kept for the design file `design` ([`Self::design_key`]), which
+    /// goes in a file beside the design, `<design file>.cache`: the model then stays with the
+    /// design's folder, whatever this cache's budget evicts, and is seen where the design is.
+    /// It is read there first and written there. This cache's folder keeps the model as before
+    /// when the file beside the design cannot be written (a folder that is read-only, or a file
+    /// of that name this did not write, which is never replaced), and is read when the file
+    /// beside the design does not hold the model. The file is disposable: a design opened
+    /// without it rebuilds what its own file does not keep, and the file is written again.
+    pub fn beside(&self, design: &Path) -> Self {
+        let beside = design.file_name().map(|name| {
+            let mut name = name.to_os_string();
+            name.push(".cache");
+            design.with_file_name(name)
+        });
+        Self { beside, ..self.clone() }
     }
 
     /// Exact source bytes, file name (which affects component names and format detection),
@@ -116,7 +136,7 @@ impl ImportCache {
     /// A cache of its own in the folder `name` inside this one, with the same budget: entries
     /// there never evict this cache's, nor these theirs.
     pub fn within(&self, name: &str) -> Self {
-        Self { directory: self.directory.join(name), budget: self.budget }
+        Self { directory: self.directory.join(name), budget: self.budget, beside: None }
     }
 
     /// The key of the model this build evaluated for the design read from `content`
@@ -135,9 +155,15 @@ impl ImportCache {
     /// incompatible or damaged entry is a miss; a write of it still pending is waited for first.
     /// Its document is read once, as an open reads a design's own model and document.
     pub fn read_design(&self, key: &str) -> Option<(solidcraft_doc::SavedModel, bool)> {
-        let path = self.path(key)?;
-        self.join_pending(Some(&path));
-        if !std::fs::symlink_metadata(&path).ok()?.file_type().is_file() {
+        let stored = self.path(key)?;
+        self.join_pending(Some(&stored));
+        // The file beside the design first ([`Self::beside`]), then this cache's folder.
+        self.beside.iter().chain([&stored]).find_map(|path| self.read_design_at(path, key))
+    }
+
+    /// [`Self::read_design`] of the entry at `path`.
+    fn read_design_at(&self, path: &Path, key: &str) -> Option<(solidcraft_doc::SavedModel, bool)> {
+        if !std::fs::symlink_metadata(path).ok()?.file_type().is_file() {
             return None;
         }
         let file = std::fs::File::open(path).ok()?;
@@ -154,10 +180,34 @@ impl ImportCache {
         // limit the entry was written under: the model leaves that to it, so the document is
         // neither parsed twice nor refused past the 16 MiB a standalone preview allows.
         let (model, standing) = reader.cache_before_document()?;
-        let doc = reader.read_document().ok()?;
-        // No partial acceptance: feature fingerprints and every saved state must match too.
-        solidcraft_doc::Model::adopt(&doc, &model).ok()?;
+        // The entry's document must read as a design, and its cache is bound to it. The model
+        // is not adopted on it here: the open adopts it on the design it read, which checks
+        // every feature's fingerprint and saved state, and evaluates what does not match. Doing
+        // it here too made every open of a large design adopt its model twice.
+        reader.read_document().ok()?;
         Some((model, standing == native_cache::CacheStanding::Current))
+    }
+
+    /// Whether the file at `path` is one this cache wrote: a container with this cache's binding.
+    fn wrote(path: &Path) -> bool {
+        std::fs::File::open(path)
+            .ok()
+            .and_then(|file| DesignContainerReader::new(file).ok())
+            .is_some_and(|mut reader| reader.reader.limited_part(BINDING, MAX_BINDING).is_ok())
+    }
+
+    /// Write the entry `bytes` as the file beside a design ([`Self::beside`]), replacing it
+    /// atomically: only where there is no file yet, or one this cache wrote. False when it was
+    /// not written, and the caller keeps the entry in this cache's folder instead.
+    fn write_beside(path: &Path, bytes: &[u8]) -> bool {
+        let Ok(_writer) = WRITER.lock() else { return false };
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if !metadata.file_type().is_file() || !Self::wrote(path) => return false,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+        crate::write_atomic(path, bytes, false).is_ok()
     }
 
     fn path(&self, key: &str) -> Option<PathBuf> {
@@ -291,6 +341,9 @@ impl ImportCache {
         if bytes.len() as u64 > self.budget.min(max_design() as u64) {
             return Err(invalid("import cache size"));
         }
+        if self.beside.as_deref().is_some_and(|beside| Self::write_beside(beside, &bytes)) {
+            return Ok(());
+        }
         std::fs::create_dir_all(&self.directory).map_err(invalid)?;
         // Serialize eviction and writes within this process. Atomic replacement also keeps
         // concurrent application instances from reading an incomplete entry.
@@ -312,11 +365,38 @@ impl ImportCache {
         &self,
         key: String,
         doc: Document,
-        mut model: solidcraft_doc::SavedModel,
+        model: solidcraft_doc::SavedModel,
         reply: Value,
         finish: impl FnOnce(&mut solidcraft_doc::SavedModel) -> bool + Send + 'static,
     ) {
         let Some(path) = self.path(&key) else { return };
+        self.write_on_thread(path, move || Some(key), doc, model, reply, finish);
+    }
+
+    /// [`Self::write_after`] for a design's model ([`Self::design_key`]) whose key takes work to
+    /// name: `key` names it on the write's thread, or says `None` to keep nothing. Until it is
+    /// written, every read of a design's model from this cache waits for it.
+    pub fn write_design_after(
+        &self,
+        key: impl FnOnce() -> Option<String> + Send + 'static,
+        doc: Document,
+        model: solidcraft_doc::SavedModel,
+        finish: impl FnOnce(&mut solidcraft_doc::SavedModel) -> bool + Send + 'static,
+    ) {
+        // Listed as this cache's folder, which stands for an entry not yet named.
+        self.write_on_thread(self.directory.clone(), key, doc, model, json!({}), finish);
+    }
+
+    /// [`Self::write_after`], the write listed as pending at `path`.
+    fn write_on_thread(
+        &self,
+        path: PathBuf,
+        key: impl FnOnce() -> Option<String> + Send + 'static,
+        doc: Document,
+        mut model: solidcraft_doc::SavedModel,
+        reply: Value,
+        finish: impl FnOnce(&mut solidcraft_doc::SavedModel) -> bool + Send + 'static,
+    ) {
         let cache = self.clone();
         let done = std::sync::Arc::new(Done::default());
         let finished = Finished(done.clone());
@@ -327,6 +407,7 @@ impl ImportCache {
             if !finish(&mut model) {
                 return;
             }
+            let Some(key) = key() else { return };
             warm_model_measures(&model.bodies);
             if let Err(e) = cache.write(&key, &doc, &model, &reply) {
                 log::info!("import was not cached: {e}");
@@ -358,7 +439,12 @@ impl ImportCache {
         let mine: Vec<std::sync::Arc<Done>> = {
             let mut pending = PENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             pending.retain(|(_, d)| !d.is_done());
-            pending.iter().filter(|(p, _)| path.map_or(p.starts_with(&self.directory), |path| p == path)).map(|(_, d)| d.clone()).collect()
+            // A write listed as this cache's folder has not named its entry yet: it may be `path`'s.
+            pending
+                .iter()
+                .filter(|(p, _)| path.map_or(p.starts_with(&self.directory), |path| p == path || *p == self.directory))
+                .map(|(_, d)| d.clone())
+                .collect()
         };
         for done in mine {
             done.wait();

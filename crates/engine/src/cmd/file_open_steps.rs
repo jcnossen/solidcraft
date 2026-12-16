@@ -81,13 +81,27 @@ impl OpenSteps {
         // A model the file had no room for in full leaves features for every open to evaluate:
         // this build keeps the whole one here the first time, and takes it from then on
         // (`leaves_states_out`). Never an earlier build's then: the file's own is this build's.
-        let partial = saved.as_ref().is_some_and(super::leaves_states_out);
-        let mut kept =
-            OpenedEvaluation::find(path, file.content.as_deref(), (saved.is_some() && !partial) || signed || !super::reuse_kept(p)?, !partial);
+        let partial = file.partial_unread || saved.as_ref().is_some_and(super::leaves_states_out);
+        let mut kept = OpenedEvaluation::find(
+            path,
+            file.content.as_deref(),
+            (saved.is_some() && !partial) || signed || !super::reuse_kept(p)?,
+            !partial,
+            partial,
+        );
         let kept_stale = kept.as_ref().is_some_and(|k| k.model.is_some() && !k.current);
         // The model kept here comes before the file's partial one.
         let kept_model = kept.as_mut().and_then(|k| k.model.take());
         let reused = kept_model.is_some();
+        // The file's own partial model comes unread: it is read here unless the whole model
+        // kept for the design is taken in its place.
+        let saved = match (file.partial_unread, unread.take()) {
+            (true, left) => left.filter(|_| !reused).and_then(solidcraft_io::UnreadStale::read),
+            (false, left) => {
+                unread = left;
+                saved
+            }
+        };
         let saved = kept_model.or(saved);
         // The file's cache from another build is neither taken, shown nor compared with a kept
         // model taken: it is read only otherwise (#29815).
