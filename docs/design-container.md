@@ -416,6 +416,12 @@ measure whether they fit the file, and once to write them. The stream that is me
 the one that is written (`Writer::part_deflated`), and the payload's SHA-256 is worked out
 beside it. The digests of the bodies' slices are worked out side by side too.
 
+A save encodes and checks the bodies on a thread of its own while it draws the design's
+thumbnail (`encode_bodies`), where it did the one after the other. When the file keeps fewer
+states than the model has, the bodies as the save encoded them go to the write of the whole
+model (`keeping_thinned_bodies`), which then encodes and checks nothing a second time. No mass
+properties are worked out for a design's kept model: no read of it takes them.
+
 A model read from the local cache was adopted twice: once where the entry was read, only to
 check it, and once by the open. It is adopted once, by the open, which checks every feature's
 fingerprint and saved state against the design it read and evaluates what does not match.

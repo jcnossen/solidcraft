@@ -306,10 +306,25 @@ impl ImportCache {
     /// Called only immediately after import, before any stand-up answer or subsequent edit.
     /// If the normal writer cannot keep a model, leave no entry that would re-import on a hit.
     pub fn write(&self, key: &str, doc: &Document, model: &solidcraft_doc::SavedModel, reply: &Value) -> Result<()> {
+        self.write_encoded(key, doc, model, reply, None)
+    }
+
+    /// [`Self::write`], with the model's bodies as a save encoded them when it has (`encoded`):
+    /// they are then not encoded and checked a second time.
+    fn write_encoded(
+        &self,
+        key: &str,
+        doc: &Document,
+        model: &solidcraft_doc::SavedModel,
+        reply: &Value,
+        encoded: Option<native_cache::EncodedBodies>,
+    ) -> Result<()> {
         let path = self.path(key).ok_or_else(|| invalid("import cache key"))?;
         // An entry here is this computer's own: its model takes the room a reader gives, so a
         // design whose file has no room for every state keeps them all here.
-        let bytes = native_cache::with_local_room(|| write_design_container_with_cache(doc, DesignCompression::Fast, None, Some(model)))?;
+        let bytes = native_cache::with_local_room(|| {
+            native_cache::with_encoded(encoded, || write_design_container_with_cache(doc, DesignCompression::Fast, None, Some(model)))
+        })?;
         let mut reader = DesignContainerReader::new(Cursor::new(&bytes))?;
         if reader.reader.limited_part(native_cache::ENTRIES[0], native_cache::max_manifest()).is_err() {
             return Err(invalid("import model was not stored"));
@@ -370,24 +385,30 @@ impl ImportCache {
         finish: impl FnOnce(&mut solidcraft_doc::SavedModel) -> bool + Send + 'static,
     ) {
         let Some(path) = self.path(&key) else { return };
-        self.write_on_thread(path, move || Some(key), doc, model, reply, finish);
+        self.write_on_thread(path, move || Some(key), doc, model, reply, None, true, finish);
     }
 
     /// [`Self::write_after`] for a design's model ([`Self::design_key`]) whose key takes work to
     /// name: `key` names it on the write's thread, or says `None` to keep nothing. Until it is
-    /// written, every read of a design's model from this cache waits for it.
+    /// written, every read of a design's model from this cache waits for it. `encoded`: the
+    /// model's bodies as the save that kept fewer states in the design's file encoded them
+    /// ([`crate::keeping_thinned_bodies`]), which are then not encoded and checked again.
     pub fn write_design_after(
         &self,
         key: impl FnOnce() -> Option<String> + Send + 'static,
         doc: Document,
         model: solidcraft_doc::SavedModel,
-        finish: impl FnOnce(&mut solidcraft_doc::SavedModel) -> bool + Send + 'static,
+        encoded: Option<native_cache::EncodedBodies>,
     ) {
         // Listed as this cache's folder, which stands for an entry not yet named.
-        self.write_on_thread(self.directory.clone(), key, doc, model, json!({}), finish);
+        // Nothing is measured for it: no read of a design's model takes the measures, and
+        // working them out for a model taken from a cache held every thread for half a minute
+        // after a save of a large design.
+        self.write_on_thread(self.directory.clone(), key, doc, model, json!({}), encoded, false, |_| true);
     }
 
     /// [`Self::write_after`], the write listed as pending at `path`.
+    #[allow(clippy::too_many_arguments)]
     fn write_on_thread(
         &self,
         path: PathBuf,
@@ -395,6 +416,8 @@ impl ImportCache {
         doc: Document,
         mut model: solidcraft_doc::SavedModel,
         reply: Value,
+        encoded: Option<native_cache::EncodedBodies>,
+        measure: bool,
         finish: impl FnOnce(&mut solidcraft_doc::SavedModel) -> bool + Send + 'static,
     ) {
         let cache = self.clone();
@@ -408,8 +431,10 @@ impl ImportCache {
                 return;
             }
             let Some(key) = key() else { return };
-            warm_model_measures(&model.bodies);
-            if let Err(e) = cache.write(&key, &doc, &model, &reply) {
+            if measure {
+                warm_model_measures(&model.bodies);
+            }
+            if let Err(e) = cache.write_encoded(&key, &doc, &model, &reply, encoded) {
                 log::info!("import was not cached: {e}");
             }
         };

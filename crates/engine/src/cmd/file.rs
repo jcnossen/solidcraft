@@ -4450,8 +4450,18 @@ impl Session {
         let cache = cache && !(design.linked_bodies_left_out && !design.links.is_empty());
         let geometry = cache.then(|| saved_geometry(self, &design)).flatten();
         let preview = preview.then(|| saved_preview(self)).flatten();
-        let thumbnail = cache.then(|| crate::thumbnail::png(self)).flatten();
-        let bytes = match provenance {
+        // The model's bodies are encoded on a thread of their own while the thumbnail is drawn
+        // here: a save of a large design did the one after the other, and drawing the picture
+        // was a quarter of it. Where no thread starts (a browser), the write encodes them.
+        let (thumbnail, bodies) = std::thread::scope(|scope| {
+            let encoding = geometry.as_ref().and_then(|model| {
+                std::thread::Builder::new().name("save-bodies".into()).spawn_scoped(scope, move || solidcraft_io::encode_bodies(model)).ok()
+            });
+            let thumbnail = cache.then(|| crate::thumbnail::png(self)).flatten();
+            (thumbnail, encoding.and_then(|encoding| encoding.join().ok()).flatten())
+        });
+        // The bodies as this write encoded them, when the file had no room for every state.
+        let write = || match provenance {
             Some(save) => solidcraft_io::write_design_container_with_provenance(
                 &design,
                 compression,
@@ -4481,11 +4491,11 @@ impl Session {
                     thumbnail.as_deref(),
                 ),
             },
-        }?;
-        // Also taken when nothing is kept, so the note never outlives its write.
-        let thinned = solidcraft_io::take_last_cache_thinned();
-        let whole = geometry.filter(|model| thinned && provenance.is_none() && !model.is_unchecked()).map(|model| (design.into_owned(), model));
-        Ok((bytes, whole))
+        };
+        let (bytes, encoded) = solidcraft_io::keeping_thinned_bodies(|| solidcraft_io::with_encoded_bodies(bodies, write));
+        let bytes = bytes?;
+        let whole = geometry.zip(encoded).filter(|(model, _)| provenance.is_none() && !model.is_unchecked());
+        Ok((bytes, whole.map(|(model, encoded)| (design.into_owned(), model, encoded))))
     }
 
     /// The container the design was opened from, read for a save to copy its unchanged blobs:
@@ -4509,19 +4519,19 @@ impl Session {
 }
 
 /// A design as a save wrote it, and its whole model ([`Session::container_bytes_and_whole_model`]).
-type WholeModel = (Document, solidcraft_doc::SavedModel);
+type WholeModel = (Document, solidcraft_doc::SavedModel, solidcraft_io::EncodedBodies);
 
 /// Keep the whole model of the design a save wrote to `path` as the container `written`, whose
 /// file had no room for every state of it ([`leaves_states_out`]): where an open looks for it
 /// ([`OpenedEvaluation`]), under the name the open of that file gives it, on a thread of its own
 /// so the save does not wait. Before, only an open kept the whole model, so each save of such a
 /// design left its next open to evaluate again every feature the file keeps no state for.
-fn keep_whole_model(path: &str, written: Vec<u8>, (design, model): WholeModel) {
+fn keep_whole_model(path: &str, written: Vec<u8>, (design, model, encoded): WholeModel) {
     let file = super::design_link::absolute(std::path::Path::new(path));
     let Some(cache) = kept_models(&file, true) else { return };
     let name = file.to_string_lossy().into_owned();
     let key = move || solidcraft_io::written_design_content(&written).map(|content| solidcraft_io::ImportCache::design_key(&content, &name));
-    cache.write_design_after(key, design, model, |_| true);
+    cache.write_design_after(key, design, model, Some(encoded));
 }
 
 /// Whether `nodes` mentions any body slot in the file's product tree.

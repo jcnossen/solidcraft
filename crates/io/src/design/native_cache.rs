@@ -146,15 +146,51 @@ pub fn take_last_cache_partial() -> Option<String> {
     LAST_CACHE_PARTIAL.with(|r| r.borrow_mut().take())
 }
 
+/// The bodies of a model as a write encoded them, each checked to decode to itself: what a write
+/// that kept fewer states in a file than the model has made of every body
+/// ([`keeping_thinned_bodies`]). A cache of the whole model is written from them without
+/// encoding and checking the bodies a second time, which is most of what a save of a large
+/// design costs ([`super::ImportCache::write_design_after`]).
+pub struct EncodedBodies(Encoded);
+
 thread_local! {
-    static LAST_CACHE_THINNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a write on this thread that thins its model keeps what it encoded
+    /// ([`keeping_thinned_bodies`]), and what the last one kept.
+    static THINNED_BODIES: std::cell::RefCell<(bool, Option<Encoded>)> = const { std::cell::RefCell::new((false, None)) };
+    /// The bodies the next model written on this thread is given, encoded ([`with_encoded`]).
+    static GIVEN_BODIES: std::cell::RefCell<Option<Encoded>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Whether the last write on this thread kept fewer states in the model cache than the model
-/// has, for the room a file gives them ([`SavedModel::thinned`]): the save then keeps the whole
-/// model on this computer for the next open ([`super::written_design_content`]).
-pub fn take_last_cache_thinned() -> bool {
-    LAST_CACHE_THINNED.with(|thinned| thinned.replace(false))
+/// Run `write` (a container written on this thread), and give with its result the model's
+/// encoded bodies when it kept fewer states in the model cache than the model has, for the room a
+/// file gives them ([`SavedModel::thinned`]): a save then keeps the whole model on this computer
+/// for the next open ([`super::written_design_content`]). `None` when every state was kept, or no
+/// model was written. The bodies are held only while a caller asks for them here.
+pub fn keeping_thinned_bodies<T>(write: impl FnOnce() -> T) -> (T, Option<EncodedBodies>) {
+    let before = THINNED_BODIES.replace((true, None));
+    let out = write();
+    let (_, bodies) = THINNED_BODIES.replace(before);
+    (out, bodies.map(EncodedBodies))
+}
+
+/// The bodies of `model` encoded and checked, as a write of its cache does first, for the write
+/// that follows ([`with_encoded`]): a save does this on a thread of its own while it draws the
+/// design's thumbnail, where it did the one after the other. `None` when the model keeps no
+/// cache, or a body could not be stored exactly: the write then encodes the bodies itself, and
+/// names the body's feature in what it says of it.
+pub fn encode_bodies(model: &SavedModel) -> Option<EncodedBodies> {
+    solidcraft_kernel::persistent_cache_backend()?;
+    let encoded = Encoded::of(model, b"{}").ok()?;
+    encoded.failures.is_empty().then_some(EncodedBodies(encoded))
+}
+
+/// Run `write` (a container written on this thread) with the bodies of the model it writes
+/// already encoded (`given`, of that model: one of another count of bodies is not used).
+pub fn with_encoded<T>(given: Option<EncodedBodies>, write: impl FnOnce() -> T) -> T {
+    let before = GIVEN_BODIES.replace(given.map(|bodies| bodies.0));
+    let out = write();
+    GIVEN_BODIES.replace(before);
+    out
 }
 
 /// Counts bytes written without allocating a compressed output buffer.
@@ -361,7 +397,11 @@ pub(super) fn encode_model_packed(model: &SavedModel, document: &[u8], file_spac
     if solidcraft_kernel::persistent_cache_backend().is_none() {
         return Err(invalid("model cache disabled after an explicit kernel override"));
     }
-    let encoded = Encoded::of(model, document)?;
+    let given = GIVEN_BODIES.take().filter(|given| given.bodies.len() == model.bodies.len());
+    let encoded = match given {
+        Some(given) => given,
+        None => Encoded::of(model, document)?,
+    };
     let total = encoded.slices.iter().fold(0usize, |n, s| n.saturating_add(s.len()));
     let max_payload = max_written_bodies();
     let cap = max_manifest().min(max_payload);
@@ -496,7 +536,11 @@ pub(super) fn encode_model_packed(model: &SavedModel, document: &[u8], file_spac
                     features.len(),
                     packed.manifest.len().saturating_add(packed.payload.len()) >> 20
                 );
-                LAST_CACHE_THINNED.with(|thinned| thinned.set(true));
+                THINNED_BODIES.with_borrow_mut(|(wanted, kept)| {
+                    if *wanted {
+                        *kept = Some(encoded);
+                    }
+                });
                 return Ok(packed);
             }
             Err(err) => {

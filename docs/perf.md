@@ -49,6 +49,51 @@ patterns, faces) catches that kind; such cases go to solidcore's corpus.
 
 # Design loading
 
+## A large design saves and opens on every thread, and a save keeps its whole model (2026-12-16)
+
+The assembly of 2,531 features of the sections below (3,011 stored bodies, 323 MiB of body
+encodings, 647 bodies in its final state) took 10.9 to 13.4 s to save, and the open after a save
+evaluated the 2,051 features whose state the file has no room for. What a save did, and does now:
+
+- The bodies' part was compressed twice on one thread: once only to measure whether it fits the
+  file, once to write it. That was half of the save. It is compressed once, in pieces of 4 MiB on
+  every thread, and the stream that was measured is the one written. The pieces joined are one
+  Deflate stream an earlier build reads; the manifest lists them, and a reader unpacks them side
+  by side.
+- The thumbnail was drawn (1.1 to 1.3 s here) and then the bodies were encoded and checked. The
+  bodies are now encoded on a thread of their own while the thumbnail is drawn.
+- Only an open kept the whole model of a design whose file has no room for it. A save keeps it
+  too, from the bodies the save encoded, on a thread of its own: it is written 0.5 to 1.5 s after
+  the save returns, and an open that comes sooner waits for it.
+
+What an open that takes the kept whole model did, and does now:
+
+- The model was adopted twice, once where its entry was read and once by the open (1.3 to 1.6 s
+  each). It is adopted once.
+- The file's own partial model was unpacked and its bodies decoded, then not used. It is left
+  unread.
+- The bodies' part was unpacked on one thread. Its pieces are unpacked side by side.
+
+A temporary program on the engine's API (`doc.open`, `file.save_as`, the app's open in steps), the
+`ci` profile, a 4-core Xeon 2.3 GHz container with 15 GB, nothing else running. Each figure is
+one command, wall clock:
+
+| Step | Before | After |
+|---|---:|---:|
+| Save (9 saves in 3 runs after) | 10.9-13.4 s | 3.7-5.0 s, the first after an open 5.2-5.8 s |
+| Open after a save | 26-31 s (2,051 features or more evaluated) | 3.4-4.1 s (none evaluated) |
+| Open that takes the kept whole model (14 opens in 3 runs after) | 5.9-6.8 s | 3.4-4.1 s |
+
+Every open gave the 647 bodies and the same total volume as the evaluated design. With the file
+beside the design deleted, the open evaluated the 2,051 to 2,092 features again (31 s) and wrote
+the file again; the next open took it. What is left of a save here is the encoding and checking
+of the bodies (about 7 s of processor time, 1.5 to 2 s on four threads), the thumbnail (1.2 s),
+the model's records (0.5 s) and the container's own writing (1 s); of an open, decoding the
+bodies (about 6 s of processor time) and adopting the model (1.5 s on one thread).
+
+Not measured: the same steps in the window on Windows, and on a machine with more threads, where
+the parts done side by side should take less.
+
 ## A design too large for its file opens from the whole model kept here (2026-12-15)
 
 The assembly of 2,531 features of the section below keeps the states of 480 features in its

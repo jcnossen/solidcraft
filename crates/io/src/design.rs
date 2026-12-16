@@ -16,7 +16,10 @@ mod text;
 mod thumbnail;
 pub use drawing::{FileKind, file_kind, read_drawing, read_drawing_file, write_drawing_container};
 pub use import_cache::ImportCache;
-pub use native_cache::{CacheStanding, read_design_geometry, take_last_cache_partial, take_last_cache_refusal, take_last_cache_thinned};
+pub use native_cache::{
+    CacheStanding, EncodedBodies, encode_bodies, keeping_thinned_bodies, read_design_geometry, take_last_cache_partial, take_last_cache_refusal,
+    with_encoded,
+};
 pub use provenance::{
     OpenPgpSignature, OpenPgpSigner, ProvenanceChain, ProvenanceRecord, ProvenanceReport, ProvenanceSave, ProvenanceSigner, ProvenanceStatus,
     ProvenanceSummary, SignatureSource, Signer,
@@ -653,7 +656,6 @@ fn write_container(
     }
     native_cache::take_last_cache_refusal();
     native_cache::take_last_cache_partial();
-    native_cache::take_last_cache_thinned();
     let cache = match geometry {
         Some(g) => match native_cache::encode_model_packed(g, &metadata, writer.file_space(2, budget), writer.expanded_space(2)) {
             Ok(cache) => Some(cache),
@@ -1689,8 +1691,8 @@ fn content_digest(read: &str, doc: &Document) -> String {
 
 /// What names the model kept for the design a save wrote as the container `written`
 /// ([`DesignFile::content`]), as the open of that file computes it: a save that kept fewer states
-/// in the file than the model has keeps the whole model under that name, and the next open takes
-/// it. `None` for a signed file, whose model no cache replaces, and for bytes that do not read as
+/// in the file than the model has ([`keeping_thinned_bodies`]) keeps the whole model under that
+/// name, and the next open takes it. `None` for a signed file, whose model no cache replaces, and for bytes that do not read as
 /// a design.
 pub fn written_design_content(written: &[u8]) -> Option<String> {
     let mut reader = DesignContainerReader::new(Cursor::new(written)).ok()?;
@@ -4848,6 +4850,44 @@ mod tests {
         assert_eq!(kept_payload.len(), payload.len());
     }
 
+    /// A write that keeps fewer states in a model cache than the model has gives the bodies it
+    /// encoded to a caller that asks for them ([`keeping_thinned_bodies`]). A cache of the whole
+    /// model written from them ([`native_cache::with_encoded`]) is the cache a write of its own
+    /// makes, and no body is encoded and checked a second time: a save of a large design did
+    /// that work twice to keep its whole model on this computer.
+    #[test]
+    fn a_thinned_model_cache_gives_its_encoded_bodies_for_the_whole_model() {
+        let model = timeline_model();
+        let document = b"{}";
+        let pieces: Vec<Vec<(usize, usize)>> = (0..40).map(|i| vec![(i, BODY)]).collect();
+        let (three, _, _) = model.thinned(&pieces, 32 * BODY + BODY / 2).unwrap();
+        let (manifest, payload) = native_cache::encode_model(&three, document, usize::MAX).unwrap();
+        let limit = payload.len() + manifest.len();
+        let whole = || native_cache::encode_model_packed(&model, document, usize::MAX, usize::MAX);
+        let encoded = || native_cache::ENCODED_UNIQUE.with(std::cell::Cell::get);
+
+        crate::limits::test_cap::set(Some(limit));
+        let (thin, bodies) = keeping_thinned_bodies(whole);
+        crate::limits::test_cap::set(None);
+        let thin = thin.unwrap();
+        assert_eq!(kept_states(&serde_json::from_slice::<Value>(&thin.manifest).unwrap()["model"]), vec![false, true, true, true]);
+        let bodies = bodies.expect("a write that kept fewer states gives the bodies it encoded");
+
+        let fresh = whole().unwrap();
+        let before = encoded();
+        let given = native_cache::with_encoded(Some(bodies), whole).unwrap();
+        assert_eq!(encoded(), before, "no body is encoded again");
+        assert_eq!(kept_states(&serde_json::from_slice::<Value>(&given.manifest).unwrap()["model"]), vec![true; 4]);
+        assert!(given.manifest == fresh.manifest && given.payload == fresh.payload && given.deflated == fresh.deflated);
+
+        // A write that keeps every state gives none, and nothing is left for the next write.
+        let (kept, none) = keeping_thinned_bodies(whole);
+        assert!(kept.is_ok() && none.is_none());
+        let before = encoded();
+        whole().unwrap();
+        assert!(encoded() > before, "a write given no bodies encodes them");
+    }
+
     /// A model whose bodies are all one part stores it once: its records, not its bodies, fill the
     /// room. When those of every state do not fit, the final state is still kept if it fits.
     #[test]
@@ -5335,6 +5375,48 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A design file whose own model cache leaves states out gives an open that model unread
+    /// ([`DesignFile::partial_unread`]): an open that takes the whole model kept for the design
+    /// never unpacks it. Read later, it is the model a reading at once gives. The name of the
+    /// kept model is the same whichever way the file is read, and is the one a save works out
+    /// from the bytes it wrote ([`written_design_content`]).
+    #[test]
+    fn a_partial_model_cache_comes_unread_to_an_open_and_reads_the_same_later() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-partial-unread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = sketched_box(2, 8);
+        let mut model = solidcraft_doc::Model::new();
+        model.evaluate(&doc);
+        let saved = model.saved(&doc).unwrap();
+        let pieces: Vec<Vec<(usize, usize)>> = (0..saved.bodies.len()).map(|i| vec![(i, 1024)]).collect();
+        let (thin, _, _) = saved.thinned(&pieces, 0).unwrap();
+        assert!(saved_model_leaves_states_out(&thin) && !saved_model_leaves_states_out(&saved));
+        let none = None::<fn(DesignPreview)>;
+
+        let partial = dir.join("partial.sc");
+        let bytes = write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&thin)).unwrap();
+        std::fs::write(&partial, &bytes).unwrap();
+        let once = read_design_file_once(&partial.to_string_lossy(), none, false).unwrap();
+        let at_once = once.model.expect("a reading at once gives the model");
+        assert!(!once.partial_unread && saved_model_leaves_states_out(&at_once));
+        let (file, unread) = read_design_file_to_open(&partial.to_string_lossy(), none, false, false).unwrap();
+        assert!(file.model.is_none() && file.stale.is_none() && file.partial_unread);
+        let later = unread.expect("the partial model comes unread").read().expect("and reads later");
+        assert_eq!(later.records, at_once.records);
+        assert_eq!(later.bodies.len(), at_once.bodies.len());
+        assert!(file.content.is_some());
+        assert_eq!(file.content, once.content);
+        assert_eq!(written_design_content(&bytes), file.content, "a save names the kept model as the open does");
+
+        // A file that keeps every state gives its model at once, and names no kept model.
+        let whole = dir.join("whole.sc");
+        std::fs::write(&whole, write_design_container_with_cache(&doc, DesignCompression::Fast, None, Some(&saved)).unwrap()).unwrap();
+        let (file, unread) = read_design_file_to_open(&whole.to_string_lossy(), none, false, false).unwrap();
+        assert!(file.model.is_some() && !file.partial_unread && unread.is_none() && file.content.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// What reading back the model kept for a sketched design costs: how often a read validates
     /// its document, and the fastest read.
     /// `cargo test -p solidcraft-io --lib -- design::tests::kept_design_read_cost --ignored --nocapture`
@@ -5452,7 +5534,7 @@ mod tests {
             // manifest check, even though this file has a usable display model.
             let count = std::rc::Rc::new(std::cell::Cell::new(0));
             let open = || DesignContainerReader::new(CountingReader { source: Cursor::new(bytes.clone()), count: count.clone() }).unwrap();
-            assert!(matches!(open().cache_or_stale_manifest(), Some(Err(_))));
+            assert!(matches!(open().cache_or_unread_manifest(false), Some(Err(_))));
             let manifest_reads = count.replace(0);
             let mut reader = open();
             assert!(reader.geometry_before_document().is_none());
