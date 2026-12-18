@@ -1,21 +1,22 @@
-# A Windows test build of a fork's branch, on GitHub's own runners. For forks only: in
-# tangency-labs/solidcraft the Test build workflow (test-build.yml) does this on its own runners,
-# and this workflow does nothing there. Not a release: the build is unsigned, carries the version
-# `<Cargo.toml version>-test+<shortsha>` (the in-app updater treats that as a development build
-# and never offers an update), and the artifact is kept for 7 days.
+# A Windows installer and portable build of a fork's branch, on GitHub's own runners. For forks
+# only: in tangency-labs/solidcraft the Test build workflow (test-build.yml) does this on its own
+# runners, and this workflow does nothing there. Not a release: the build is unsigned, carries the
+# version `<Cargo.toml version>-test+<shortsha>` (the in-app updater treats that as a development
+# build and never offers an update), and the artifacts are kept for 14 days.
 #
-# It runs on a push to a `claude/**` branch and from Actions > Fork Windows build > Run workflow
-# (once this file is on the fork's default branch). A newer push to the same branch replaces the
-# build still running for it. The packaging is the release's own script
-# (packaging/windows/package.ps1 -PortableOnly): solidcraft.exe and the CLI in one zip.
+# It runs on a push to `main` or a `claude/**` branch and from Actions > Fork Windows build > Run
+# workflow. A newer push to the same branch replaces the build still running for it. The packaging
+# is the release's own script (packaging/windows/package.ps1): the WiX MSI installer (Start menu
+# shortcut, file associations, PATH) and the portable zip (solidcraft.exe and the CLI).
 #
-# Download: the run's page (Actions > Fork Windows build > the run) lists the zip under Artifacts.
+# Download: the run's page (Actions > Fork Windows build > the run) lists the installer and zip
+# under Artifacts.
 name: Fork Windows build
 
 on:
   workflow_dispatch:
   push:
-    branches: ["claude/**"]
+    branches: ["main", "claude/**"]
     # A push of documents alone builds nothing, and leaves a build that is running alone.
     paths-ignore: ["docs/**", "**.md"]
 
@@ -32,7 +33,7 @@ env:
 
 jobs:
   windows:
-    name: Windows portable
+    name: Windows installer & portable
     if: github.repository_owner != 'tangency-labs'
     runs-on: windows-latest
     timeout-minutes: 330
@@ -46,6 +47,11 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: fork-windows-build
+      - name: Install WiX
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add -g WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2
       - name: Version
         shell: pwsh
         run: |
@@ -53,13 +59,22 @@ jobs:
           $short = "${{ github.sha }}".Substring(0, 7)
           "SOLIDCRAFT_VERSION=$(($base -split '-')[0])-test+$short" >> $env:GITHUB_ENV
           "SHORT_SHA=$short" >> $env:GITHUB_ENV
-      - name: Build and package (portable zip)
+      - name: Build and package (MSI installer and portable zip)
         shell: pwsh
-        run: ./packaging/windows/package.ps1 -Arch x64 -PortableOnly
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        run: ./packaging/windows/package.ps1 -Arch x64
+      - name: Upload Windows MSI installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: solidcraft-${{ env.SHORT_SHA }}-windows-msi
+          path: dist/release/*.msi
+          retention-days: 14
+          compression-level: 0
+          if-no-files-found: error
+      - name: Upload Windows portable zip
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: solidcraft-${{ env.SHORT_SHA }}-windows-portable
           path: dist/release/*-portable.zip
-          retention-days: 7
+          retention-days: 14
           compression-level: 0
           if-no-files-found: error
